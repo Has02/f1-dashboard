@@ -10,6 +10,10 @@ Key design notes:
     highest speed at the nearest matching xy position
 """
 
+import os
+import json
+import time
+import hashlib
 import requests
 import pandas as pd
 import numpy as np
@@ -17,19 +21,53 @@ import plotly.graph_objects as go
 from typing import Optional, Dict, Tuple
 
 BASE_URL = "https://api.openf1.org/v1"
+_CACHE_DIR = os.path.join(os.path.dirname(__file__), ".f1_cache")
+os.makedirs(_CACHE_DIR, exist_ok=True)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# LOW-LEVEL FETCH
+# LOW-LEVEL FETCH (with disk cache + 429 retry)
 # ─────────────────────────────────────────────────────────────────────────────
+
+def _cache_key(endpoint, params):
+    raw = json.dumps({"e": endpoint, "p": {k: str(v) for k, v in params.items()}}, sort_keys=True)
+    return hashlib.md5(raw.encode()).hexdigest()
+
 
 def _get(endpoint, **params):
-    try:
-        r = requests.get(f"{BASE_URL}/{endpoint}", params=params, timeout=25)
-        r.raise_for_status()
-        return r.json()
-    except Exception:
-        return []
+    key = _cache_key(endpoint, params)
+    path = os.path.join(_CACHE_DIR, f"tel_{key}.json")
+    if os.path.exists(path):
+        try:
+            with open(path) as f:
+                obj = json.load(f)
+            if time.time() - obj.get("ts", 0) < 86400:
+                return obj["data"]
+        except Exception:
+            pass
+
+    for attempt in range(4):
+        try:
+            r = requests.get(f"{BASE_URL}/{endpoint}", params=params, timeout=25)
+            if r.status_code == 404:
+                return []
+            if r.status_code == 429:
+                time.sleep(0.6 * (attempt + 1))
+                continue
+            r.raise_for_status()
+            data = r.json()
+            if isinstance(data, list):
+                try:
+                    with open(path, "w") as f:
+                        json.dump({"ts": time.time(), "data": data}, f)
+                except Exception:
+                    pass
+                return data
+            return []
+        except Exception:
+            if attempt < 3:
+                time.sleep(0.5 * (attempt + 1))
+    return []
 
 
 def _hex_to_rgba(hex_color, alpha=0.25):
@@ -320,6 +358,14 @@ def make_channel_map(telemetry_df, channel, driver_acronym, team_color, track_x,
 
     valid = ~(np.isnan(x) | np.isnan(y))
     x, y, val = x[valid], y[valid], val[valid]
+    if len(x) == 0:
+        fig.add_annotation(
+            text="No valid GPS coordinates for this lap",
+            xref="paper", yref="paper", x=0.5, y=0.5,
+            showarrow=False, font=dict(color="#888", size=14),
+        )
+        fig.update_layout(**_map_layout())
+        return fig
 
     cmin, cmax = meta["range"] if meta["range"] else (float(np.nanmin(val)), float(np.nanmax(val)))
 
@@ -401,7 +447,7 @@ def make_telemetry_traces(telemetry_dict, driver_colors):
 
         # X axis: real distance if available, else sample index
         if use_distance and "distance" in tel_df.columns:
-            x_vals = tel_df["distance"].fillna(method="ffill").values
+            x_vals = tel_df["distance"].ffill().values
         else:
             x_vals = np.arange(len(tel_df))
 

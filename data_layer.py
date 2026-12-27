@@ -32,7 +32,7 @@ except ImportError:
     _FF1_AVAILABLE = False
 
 def fastf1_available() -> bool:
-    return _FF1_AVAILABLE
+    return _FF1_AVAILABLE and bool(os.environ.get("F1_USERNAME") and os.environ.get("F1_PASSWORD"))
 
 _FF1_SESSION_MAP = {
     "Practice 1": "Practice 1", "Practice 2": "Practice 2",
@@ -44,7 +44,9 @@ _FF1_SESSION_MAP = {
 _session_cache = {}
 
 def _load_ff1_session(year, gp, session_name):
-    if not _FF1_AVAILABLE:
+    if not fastf1_available():
+        return None
+    if "testing" in str(gp).lower() or str(session_name).lower().startswith("day "):
         return None
     key = (year, gp, session_name)
     if key in _session_cache:
@@ -53,10 +55,14 @@ def _load_ff1_session(year, gp, session_name):
         ff1_name = _FF1_SESSION_MAP.get(session_name, session_name)
         sess = fastf1.get_session(year, gp, ff1_name)
         sess.load(telemetry=True, weather=False, messages=False, laps=True)
+        if sess.laps is None or sess.laps.empty:
+            _session_cache[key] = None
+            return None
         _session_cache[key] = sess
         return sess
     except Exception as e:
         print(f"[FastF1] session load failed: {e}")
+        _session_cache[key] = None
         return None
 
 def _lap_to_telemetry(lap) -> pd.DataFrame:
@@ -146,9 +152,15 @@ def _openf1_lap_tel(session_key, driver_number, lap_number, laps_df):
     if df.empty:
         return df
     if "x" in df.columns and "y" in df.columns:
-        dx = np.diff(pd.to_numeric(df["x"], errors="coerce").fillna(0).values, prepend=0)
-        dy = np.diff(pd.to_numeric(df["y"], errors="coerce").fillna(0).values, prepend=0)
-        df["distance"] = np.cumsum(np.sqrt(dx**2 + dy**2))
+        xv = pd.to_numeric(df["x"], errors="coerce").ffill().bfill().fillna(0).values
+        yv = pd.to_numeric(df["y"], errors="coerce").ffill().bfill().fillna(0).values
+        if len(xv) > 0:
+            dx = np.diff(xv, prepend=xv[0])
+            dy = np.diff(yv, prepend=yv[0])
+            # OpenF1 location coordinates are in decimeters (1/10 m)
+            df["distance"] = np.cumsum(np.sqrt(dx**2 + dy**2)) / 10.0
+        else:
+            df["distance"] = np.array([], dtype=float)
     else:
         df["distance"] = np.arange(len(df), dtype=float)
     df["source"] = "openf1"
@@ -177,14 +189,16 @@ def get_lap_telemetry(driver_acronym, lap_number,
 
 def get_qual_best_telemetry(driver_acronym, segment,
                             year, gp,
-                            session_key, driver_number, laps_df) -> tuple:
+                            session_key, driver_number, laps_df,
+                            session_name="Qualifying") -> tuple:
     """
     Returns (telemetry_df, lap_time_seconds, lap_number).
-    Uses FastF1 best lap for the Q segment when available.
+    Uses FastF1 best lap for the Q segment (or session) when available,
+    falling back to OpenF1 fastest lap.
     """
     if _FF1_AVAILABLE:
         try:
-            sess = _load_ff1_session(year, gp, "Qualifying")
+            sess = _load_ff1_session(year, gp, session_name)
             if sess is not None:
                 lap = _best_lap_in_segment(sess, driver_acronym, segment)
                 if lap is not None:
@@ -275,9 +289,9 @@ def get_delta_to_ref(ref_acronym, comp_acronym,
 # ─────────────────────────────────────────────────────────────────────────────
 
 def detect_corners(tel_df: pd.DataFrame,
-                   min_corner_len_m: float = 50.0,
-                   curvature_threshold: float = 0.0003,
-                   merge_gap_m: float = 80.0) -> pd.DataFrame:
+                   min_corner_len_m: float = 35.0,
+                   curvature_threshold: float = 0.0035,
+                   merge_gap_m: float = 50.0) -> pd.DataFrame:
     """
     Detect corners via track curvature (dheading/ddistance).
     Returns DataFrame: corner_num, start_dist, end_dist, apex_dist,
@@ -291,8 +305,11 @@ def detect_corners(tel_df: pd.DataFrame,
     d = tel_df["distance"].values.astype(float)
     s = tel_df["speed"].values.astype(float) if "speed" in tel_df.columns else np.full(len(x), 200.0)
 
-    # Smooth to reduce GPS noise
-    win = max(5, min(31, len(x) // 20 * 2 + 1))
+    # Smooth to reduce GPS noise (adapt window to sampling rate: ~3.7Hz OpenF1 vs ~240Hz FastF1)
+    if len(x) < 1000:
+        win = max(3, min(7, len(x) // 40 * 2 + 1))
+    else:
+        win = max(5, min(31, len(x) // 20 * 2 + 1))
     xs  = pd.Series(x).rolling(win, min_periods=1, center=True).mean().values
     ys  = pd.Series(y).rolling(win, min_periods=1, center=True).mean().values
 

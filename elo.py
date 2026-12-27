@@ -112,7 +112,9 @@ def _run_elo_pass(
             sdf = results_by_sk.get(sk)
             if sdf is None or sdf.empty:
                 continue
-            w = weights[sname]
+            w = weights.get(sname, 0.0)
+            if w == 0.0 and not (record_history and sname in ("Race", "Qualifying")):
+                continue
 
             classified = []
             dnfs = []
@@ -154,9 +156,45 @@ def _run_elo_pass(
             if n < 2:
                 continue
 
-            round_had_update = True
             pre_drv = {p["driver_number"]: driver_elo[p["driver_number"]] for p in participants}
             pre_car = {p["team"]: car_elo[p["team"]] for p in participants}
+
+            if record_history and sname == "Race" and len(classified) >= 2:
+                for p in participants:
+                    driver_races[p["driver_number"]] += 1
+                for i, pi in enumerate(classified):
+                    di = pi["driver_number"]
+                    ti = pi["team"]
+                    exp_pos = 1.0 + sum(
+                        1.0 - _expected_score(pre_car[ti], pre_car[pj["team"]])
+                        for j, pj in enumerate(classified) if i != j
+                    )
+                    driver_pos_vs_car[di].append(exp_pos - pi["pos"])
+
+            if record_history and sname in ("Race", "Qualifying"):
+                cls_by_team = defaultdict(list)
+                for p in classified:
+                    cls_by_team[p["team"]].append(p)
+                for t_members in cls_by_team.values():
+                    if len(t_members) == 2:
+                        a, b = t_members[0], t_members[1]
+                        if a["pos"] < b["pos"]:
+                            winner, loser = a["driver_number"], b["driver_number"]
+                        elif b["pos"] < a["pos"]:
+                            winner, loser = b["driver_number"], a["driver_number"]
+                        else:
+                            continue
+                        if sname == "Race":
+                            race_h2h_wins[winner] += 1
+                            race_h2h_losses[loser] += 1
+                        else:
+                            qual_h2h_wins[winner] += 1
+                            qual_h2h_losses[loser] += 1
+
+            if w <= 0.0:
+                continue
+
+            round_had_update = True
             combined = {
                 p["driver_number"]: pre_drv[p["driver_number"]] + (pre_car[p["team"]] - BASE_ELO)
                 for p in participants
@@ -180,39 +218,9 @@ def _run_elo_pass(
                     r_sum += actual - _expected_score(si, combined[dj])
                 residuals[di] = r_sum / (n - 1)
 
-            if record_history and sname == "Race" and len(classified) >= 2:
-                for i, pi in enumerate(classified):
-                    di = pi["driver_number"]
-                    ti = pi["team"]
-                    exp_pos = 1.0 + sum(
-                        1.0 - _expected_score(pre_car[ti], pre_car[pj["team"]])
-                        for j, pj in enumerate(classified) if i != j
-                    )
-                    driver_pos_vs_car[di].append(exp_pos - pi["pos"])
-
             by_team = defaultdict(list)
             for p in participants:
                 by_team[p["team"]].append(p)
-
-            if record_history and sname in ("Race", "Qualifying"):
-                cls_by_team = defaultdict(list)
-                for p in classified:
-                    cls_by_team[p["team"]].append(p)
-                for t_members in cls_by_team.values():
-                    if len(t_members) == 2:
-                        a, b = t_members[0], t_members[1]
-                        if a["pos"] < b["pos"]:
-                            winner, loser = a["driver_number"], b["driver_number"]
-                        elif b["pos"] < a["pos"]:
-                            winner, loser = b["driver_number"], a["driver_number"]
-                        else:
-                            continue
-                        if sname == "Race":
-                            race_h2h_wins[winner] += 1
-                            race_h2h_losses[loser] += 1
-                        else:
-                            qual_h2h_wins[winner] += 1
-                            qual_h2h_losses[loser] += 1
 
             for tname, t_members in by_team.items():
                 seen_teams.add(tname)
@@ -229,8 +237,6 @@ def _run_elo_pass(
                     if driver_elo[dnum] > driver_peak[dnum]:
                         driver_peak[dnum] = driver_elo[dnum]
                     driver_sessions[dnum] += 1
-                    if sname == "Race":
-                        driver_races[dnum] += 1
 
         if rnum == early_cutoff:
             early_car_snapshot = dict(car_elo)
@@ -337,9 +343,9 @@ def compute_season_elo(
     sessions_by_mk = defaultdict(list)
     for _, srow in season_sessions_df.iterrows():
         sname = str(srow.get("session_name") or "")
-        if sname in weights and pd.notna(srow.get("meeting_key")) and pd.notna(srow.get("session_key")):
+        if sname in _SESSION_ORDER and pd.notna(srow.get("meeting_key")) and pd.notna(srow.get("session_key")):
             sessions_by_mk[int(srow["meeting_key"])].append((
-                _SESSION_ORDER.get(sname, 9),
+                _SESSION_ORDER[sname],
                 int(srow["session_key"]),
                 sname,
             ))

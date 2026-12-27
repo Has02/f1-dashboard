@@ -422,23 +422,24 @@ with st.sidebar:
     st.markdown('<div class="section-header">🏁 Drivers</div>', unsafe_allow_html=True)
     drivers_df = get_drivers(session_key)
     if drivers_df.empty:
-        st.warning("No driver data.")
-        st.stop()
-
-    driver_labels = drivers_df.apply(
-        lambda r: f"{r.get('name_acronym','???')} — {r.get('full_name','?')}", axis=1
-    ).tolist()
-    selected_driver_indices = st.multiselect(
-        "Compare Drivers (up to 5)",
-        options=range(len(driver_labels)),
-        format_func=lambda i: driver_labels[i],
-        default=list(range(min(3, len(driver_labels)))),
-        max_selections=5,
-    )
-    if not selected_driver_indices:
-        st.info("Select at least one driver.")
-        st.stop()
-    selected_drivers = drivers_df.iloc[selected_driver_indices].reset_index(drop=True)
+        st.warning("No driver data for this session.")
+        selected_drivers = pd.DataFrame()
+    else:
+        driver_labels = drivers_df.apply(
+            lambda r: f"{r.get('name_acronym','???')} — {r.get('full_name','?')}", axis=1
+        ).tolist()
+        selected_driver_indices = st.multiselect(
+            "Compare Drivers (up to 5)",
+            options=range(len(driver_labels)),
+            format_func=lambda i: driver_labels[i],
+            default=list(range(min(3, len(driver_labels)))),
+            max_selections=5,
+        )
+        if not selected_driver_indices:
+            st.info("Select at least one driver for session analysis.")
+            selected_drivers = pd.DataFrame()
+        else:
+            selected_drivers = drivers_df.iloc[selected_driver_indices].reset_index(drop=True)
 
     st.markdown("---")
     st.markdown('<div class="section-header">⚙️ Options</div>', unsafe_allow_html=True)
@@ -459,71 +460,72 @@ with st.sidebar:
 
 # ─── LOAD LAP DATA ────────────────────────────────────────────────────────────
 
-with st.spinner("Fetching lap data…"):
-    all_laps = []
-    prog = st.progress(0)
-    for i, (_, row) in enumerate(selected_drivers.iterrows()):
-        drv_num = int(row["driver_number"])
-        laps = get_laps(session_key, drv_num)
-        if not laps.empty:
-            laps["driver_number"] = drv_num
-            laps["acronym"]       = row.get("name_acronym", str(drv_num))
-            laps["team_name"]     = row.get("team_name", "")
-            laps["team_colour"]   = row.get("team_colour", driver_color(row.get("team_name","")))
-            all_laps.append(laps)
-        prog.progress((i+1)/len(selected_drivers))
-    prog.empty()
+all_laps = []
+if not selected_drivers.empty:
+    with st.spinner("Fetching lap data…"):
+        prog = st.progress(0)
+        for i, (_, row) in enumerate(selected_drivers.iterrows()):
+            drv_num = int(row["driver_number"])
+            laps = get_laps(session_key, drv_num)
+            if not laps.empty:
+                laps["driver_number"] = drv_num
+                laps["acronym"]       = row.get("name_acronym", str(drv_num))
+                laps["team_name"]     = row.get("team_name", "")
+                laps["team_colour"]   = row.get("team_colour", driver_color(row.get("team_name","")))
+                all_laps.append(laps)
+            prog.progress((i+1)/len(selected_drivers))
+        prog.empty()
 
-if not all_laps:
-    st.error("No lap data found.")
-    st.stop()
+if all_laps:
+    laps_df = pd.concat(all_laps, ignore_index=True)
+    for col in ["duration_sector_1","duration_sector_2","duration_sector_3","lap_duration","lap_number"]:
+        if col in laps_df.columns:
+            laps_df[col] = pd.to_numeric(laps_df[col], errors="coerce")
 
-laps_df = pd.concat(all_laps, ignore_index=True)
-for col in ["duration_sector_1","duration_sector_2","duration_sector_3","lap_duration","lap_number"]:
-    if col in laps_df.columns:
-        laps_df[col] = pd.to_numeric(laps_df[col], errors="coerce")
+    if exclude_pits:
+        laps_df = laps_df[laps_df.get("is_pit_out_lap", pd.Series(False, index=laps_df.index)) != True]
+        laps_df = laps_df[laps_df["lap_duration"].notna() & (laps_df["lap_duration"] > 0)]
 
-if exclude_pits:
-    laps_df = laps_df[laps_df.get("is_pit_out_lap", pd.Series(False, index=laps_df.index)) != True]
-    laps_df = laps_df[laps_df["lap_duration"].notna() & (laps_df["lap_duration"] > 0)]
-
-# Tyre compound
-stints_df = get_stints(session_key) if show_tyre else pd.DataFrame()
-if show_tyre and not stints_df.empty:
-    stints_df["driver_number"] = pd.to_numeric(stints_df["driver_number"], errors="coerce")
-    def _compound(row):
-        ds = stints_df[stints_df["driver_number"] == row["driver_number"]]
-        for _, st_ in ds.iterrows():
-            if st_.get("lap_start",0) <= row["lap_number"] <= st_.get("lap_end",9999):
-                return st_.get("compound","UNKNOWN")
-        return "UNKNOWN"
-    laps_df["compound"] = laps_df.apply(_compound, axis=1)
+    # Tyre compound
+    stints_df = get_stints(session_key) if show_tyre else pd.DataFrame()
+    if show_tyre and not stints_df.empty:
+        stints_df["driver_number"] = pd.to_numeric(stints_df["driver_number"], errors="coerce")
+        def _compound(row):
+            ds = stints_df[stints_df["driver_number"] == row["driver_number"]]
+            for _, st_ in ds.iterrows():
+                if st_.get("lap_start",0) <= row["lap_number"] <= st_.get("lap_end",9999):
+                    return st_.get("compound","UNKNOWN")
+            return "UNKNOWN"
+        laps_df["compound"] = laps_df.apply(_compound, axis=1)
+    else:
+        laps_df["compound"] = "UNKNOWN"
 else:
-    laps_df["compound"] = "UNKNOWN"
+    laps_df = pd.DataFrame()
 
 # ─── SUMMARY METRICS ──────────────────────────────────────────────────────────
 
-st.markdown(f"""
-<div class='section-header'>📊 {selected_meeting.get('meeting_name','').upper()} · {session_type.upper()}</div>
-""", unsafe_allow_html=True)
+if not selected_drivers.empty and not laps_df.empty:
+    st.markdown(f"""
+    <div class='section-header'>📊 {selected_meeting.get('meeting_name','').upper()} · {session_type.upper()}</div>
+    """, unsafe_allow_html=True)
 
-mcols = st.columns(len(selected_drivers))
-for i, (_, drv) in enumerate(selected_drivers.iterrows()):
-    dl = laps_df[laps_df["acronym"] == drv.get("name_acronym")]
-    color = f"#{str(drv.get('team_colour','ffffff')).lstrip('#')}"
-    with mcols[i]:
-        st.markdown(f"""
-        <div class='metric-card' style='border-top:3px solid {color};'>
-          <div style='font-size:17px;font-weight:900;color:{color};letter-spacing:2px;'>{drv.get('name_acronym','???')}</div>
-          <div style='font-size:11px;color:#555;margin-bottom:8px;'>{drv.get('team_name','')}</div>
-          <div class='metric-label'>Best Lap</div>
-          <div class='metric-value'>{fmt_time(dl['lap_duration'].min() if not dl.empty else None)}</div>
-          <div style='margin-top:8px;display:flex;justify-content:space-around;'>
-            {''.join(f"<div><div class='metric-label'>S{j+1}</div><div style='font-family:monospace;font-size:12px;color:#ccc;'>{fmt_time(dl[f'duration_sector_{j+1}'].min() if f'duration_sector_{j+1}' in dl else None)}</div></div>" for j in range(3))}
-          </div>
-        </div>""", unsafe_allow_html=True)
+    mcols = st.columns(len(selected_drivers))
+    for i, (_, drv) in enumerate(selected_drivers.iterrows()):
+        dl = laps_df[laps_df["acronym"] == drv.get("name_acronym")]
+        color = f"#{str(drv.get('team_colour','ffffff')).lstrip('#')}"
+        with mcols[i]:
+            st.markdown(f"""
+            <div class='metric-card' style='border-top:3px solid {color};'>
+              <div style='font-size:17px;font-weight:900;color:{color};letter-spacing:2px;'>{drv.get('name_acronym','???')}</div>
+              <div style='font-size:11px;color:#555;margin-bottom:8px;'>{drv.get('team_name','')}</div>
+              <div class='metric-label'>Best Lap</div>
+              <div class='metric-value'>{fmt_time(dl['lap_duration'].min() if not dl.empty else None)}</div>
+              <div style='margin-top:8px;display:flex;justify-content:space-around;'>
+                {''.join(f"<div><div class='metric-label'>S{j+1}</div><div style='font-family:monospace;font-size:12px;color:#ccc;'>{fmt_time(dl[f'duration_sector_{j+1}'].min() if f'duration_sector_{j+1}' in dl else None)}</div></div>" for j in range(3))}
+              </div>
+            </div>""", unsafe_allow_html=True)
 
-st.markdown("<br>", unsafe_allow_html=True)
+    st.markdown("<br>", unsafe_allow_html=True)
 
 # ─── TABS ─────────────────────────────────────────────────────────────────────
 
@@ -823,6 +825,15 @@ with tab_season:
                     hovermode="x unified", height=400, margin=dict(l=10, r=10, t=35, b=10),
                 )
                 st.plotly_chart(fig_wcc, use_container_width=True)
+
+# ── Stop session-comparison tabs cleanly if no drivers or laps loaded ─────────
+if selected_drivers.empty or laps_df.empty:
+    _session_msg = ("Select at least one driver in the sidebar to view session analysis."
+                    if selected_drivers.empty else "No lap data found for the selected drivers in this session.")
+    for _t in (tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9):
+        with _t:
+            st.info(_session_msg)
+    st.stop()
 
 # ══════════════════════════════════════════════════════════════════════════════
 # TAB 1 — LAP TIMES

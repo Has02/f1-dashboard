@@ -412,11 +412,11 @@ def compute_season_elo(
             "wdc_rank": wdc_rank_map.get(dnum),
         })
 
-    leaderboard = (
-        pd.DataFrame(lb_rows)
-        .sort_values(["driver_elo", "avg_pos_vs_car"], ascending=[False, False])
-        .reset_index(drop=True)
+    lb_rows.sort(
+        key=lambda r: (driver_elo[r["driver_number"]], p2["driver_peak"][r["driver_number"]], -r["driver_number"]),
+        reverse=True,
     )
+    leaderboard = pd.DataFrame(lb_rows).reset_index(drop=True)
     leaderboard.insert(0, "elo_rank", range(1, len(leaderboard) + 1))
     leaderboard["rank_vs_wdc"] = leaderboard.apply(
         lambda r: (int(r["wdc_rank"]) - int(r["elo_rank"])) if pd.notna(r["wdc_rank"]) else None,

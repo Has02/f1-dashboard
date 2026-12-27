@@ -129,7 +129,8 @@ def _run_elo_pass(
                 driver_latest_team[dnum] = tname
 
                 pos_val = pd.to_numeric(r.get("position"), errors="coerce")
-                is_dnf = _is_true(r.get("dnf")) or pd.isna(pos_val)
+                is_qual_session = sname in ("Qualifying", "Sprint Qualifying")
+                is_dnf = pd.isna(pos_val) if is_qual_session else (_is_true(r.get("dnf")) or pd.isna(pos_val))
                 laps_done = pd.to_numeric(r.get("number_of_laps"), errors="coerce")
                 laps_done = float(laps_done) if pd.notna(laps_done) else 0.0
 

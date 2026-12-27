@@ -1314,7 +1314,7 @@ with tab5:
                 ))
 
             max_pos = max(22, int(pos_df["position"].max()) if pos_df["position"].notna().any() else 22)
-            fig_pos.update_yaxes(autorange="reversed", title="Position",
+            fig_pos.update_yaxes(range=[max_pos + 0.5, 0.5], title="Position",
                                  tickvals=list(range(1, max_pos + 1)), gridcolor="#222")
             fig_pos.update_xaxes(title="Time", gridcolor="#222")
             fig_pos.update_layout(
@@ -1647,7 +1647,8 @@ with tab9:
                 corner_labels = [f"T{n}  ({corners_df.loc[corners_df['corner_num']==n,'length_m'].values[0]:.0f}m)"
                                  for n in corner_nums]
                 sel_corner_idx = st.selectbox("Corner", range(len(corner_nums)),
-                                              format_func=lambda i: corner_labels[i], key="ca_corner")
+                                              format_func=lambda i: corner_labels[i],
+                                              key=f"ca_corner_{session_key}_{ca_seg}_{ref_drv_ca}")
                 corner_row = corners_df.iloc[sel_corner_idx]
 
                 v_s    = float(corner_row["view_start"])

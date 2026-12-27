@@ -1062,11 +1062,13 @@ with tab_elo:
                             hovertemplate=f"<b>{acr}</b> %{{x}}: %{{y:.1f}}<extra></extra>",
                         ))
                     fig_de.add_hline(y=1500, line_dash="dot", line_color="#444")
+                    elo_round_order = [f"R{r}" for r in sorted(drv_hist["round_num"].unique())]
                     fig_de.update_layout(
                         title=dict(text="Driver Elo Over Season", font=dict(size=13, color="#ccc")),
                         template="plotly_dark", paper_bgcolor="#0d0d0f", plot_bgcolor="#13131a",
                         font=dict(family="Exo 2", color="#ccc"),
-                        xaxis=dict(title="Round", gridcolor="#222"),
+                        xaxis=dict(title="Round", gridcolor="#222",
+                                   categoryorder="array", categoryarray=elo_round_order),
                         yaxis=dict(title="Driver Elo", gridcolor="#222"),
                         legend=dict(bgcolor="#0d0d0f", bordercolor="#333", borderwidth=1),
                         hovermode="x unified", height=400, margin=dict(l=10, r=10, t=35, b=10),
@@ -1088,11 +1090,13 @@ with tab_elo:
                             hovertemplate=f"<b>{tname}</b> %{{x}}: %{{y:.1f}}<extra></extra>",
                         ))
                     fig_ce.add_hline(y=1500, line_dash="dot", line_color="#444")
+                    car_round_order = [f"R{r}" for r in sorted(car_hist["round_num"].unique())]
                     fig_ce.update_layout(
                         title=dict(text="Car Elo Over Season (Constructor Pace)", font=dict(size=13, color="#ccc")),
                         template="plotly_dark", paper_bgcolor="#0d0d0f", plot_bgcolor="#13131a",
                         font=dict(family="Exo 2", color="#ccc"),
-                        xaxis=dict(title="Round", gridcolor="#222"),
+                        xaxis=dict(title="Round", gridcolor="#222",
+                                   categoryorder="array", categoryarray=car_round_order),
                         yaxis=dict(title="Car Elo", gridcolor="#222"),
                         legend=dict(bgcolor="#0d0d0f", bordercolor="#333", borderwidth=1),
                         hovermode="x unified", height=400, margin=dict(l=10, r=10, t=35, b=10),

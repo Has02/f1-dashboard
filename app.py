@@ -28,7 +28,7 @@ try:
     DATA_LAYER_AVAILABLE = True
 except ImportError:
     DATA_LAYER_AVAILABLE = False
-    def fastf1_available(): return False
+    def fastf1_available(*_args, **_kwargs): return False
 
 # ─── CONFIG ───────────────────────────────────────────────────────────────────
 
@@ -44,11 +44,13 @@ CACHE_DIR    = os.path.join(os.path.dirname(__file__), ".f1_cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 
 TEAM_COLORS = {
-    "Red Bull Racing": "#3671C6", "Ferrari": "#E8002D",
-    "Mercedes": "#27F4D2",        "McLaren": "#FF8000",
-    "Aston Martin": "#229971",    "Alpine": "#FF87BC",
-    "Williams": "#64C4FF",        "RB": "#6692FF",
-    "Kick Sauber": "#52E252",     "Haas F1 Team": "#B6BABD",
+    "Red Bull Racing": "#4781D7", "Ferrari": "#ED1131",
+    "Mercedes": "#00D7B6",        "McLaren": "#F47600",
+    "Aston Martin": "#229971",    "Alpine": "#00A1E8",
+    "Williams": "#1868DB",        "Racing Bulls": "#6C98FF",
+    "RB": "#6692FF",              "Audi": "#F50537",
+    "Kick Sauber": "#52E252",     "Cadillac": "#909090",
+    "Haas F1 Team": "#9C9FA2",
 }
 DEFAULT_COLOR = "#FFFFFF"
 
@@ -140,21 +142,109 @@ def fetch(endpoint, **params):
     cached = _cache_read(key)
     if cached is not None:
         return cached
-    try:
-        r = requests.get(f"{BASE_URL}/{endpoint}", params=params, timeout=15)
-        r.raise_for_status()
-        data = r.json()
-        _cache_write(key, data)
-        return data
-    except Exception as e:
-        st.error(f"API error on /{endpoint}: {e}")
-        return []
+    last_err = None
+    for attempt in range(4):
+        try:
+            r = requests.get(f"{BASE_URL}/{endpoint}", params=params, timeout=20)
+            if r.status_code == 404:
+                _cache_write(key, [])
+                return []
+            if r.status_code == 429:
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            r.raise_for_status()
+            data = r.json()
+            if isinstance(data, list):
+                _cache_write(key, data)
+                return data
+            return []
+        except Exception as e:
+            last_err = e
+            if attempt < 3:
+                time.sleep(0.4 * (attempt + 1))
+    if last_err is not None:
+        st.error(f"API error on /{endpoint}: {last_err}")
+    return []
+
+@st.cache_data(ttl=3600)
+def fetch_query(endpoint, query_str):
+    key = _cache_key(endpoint, {"_q": query_str})
+    cached = _cache_read(key)
+    if cached is not None:
+        return cached
+    for attempt in range(4):
+        try:
+            r = requests.get(f"{BASE_URL}/{endpoint}?{query_str}", timeout=25)
+            if r.status_code == 404:
+                _cache_write(key, [])
+                return []
+            if r.status_code == 429:
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            r.raise_for_status()
+            data = r.json()
+            if isinstance(data, list):
+                _cache_write(key, data)
+                return data
+            return []
+        except Exception:
+            if attempt < 3:
+                time.sleep(0.4 * (attempt + 1))
+    return []
 
 @st.cache_data(ttl=3600)
 def get_meetings(year):
     data = fetch("meetings", year=year)
     if not data: return pd.DataFrame()
     return pd.DataFrame(data).sort_values("date_start").reset_index(drop=True)
+
+@st.cache_data(ttl=3600)
+def get_season_sessions(year):
+    data = fetch("sessions", year=year)
+    return pd.DataFrame(data) if data else pd.DataFrame()
+
+@st.cache_data(ttl=3600)
+def get_season_podiums(min_mk, max_mk):
+    data = fetch_query("session_result", f"position<=3&meeting_key>={int(min_mk)}&meeting_key<={int(max_mk)}")
+    return pd.DataFrame(data) if data else pd.DataFrame()
+
+@st.cache_data(ttl=3600)
+def get_championship_drivers(min_mk, max_mk):
+    data = fetch_query("championship_drivers", f"meeting_key>={int(min_mk)}&meeting_key<={int(max_mk)}")
+    return pd.DataFrame(data) if data else pd.DataFrame()
+
+@st.cache_data(ttl=3600)
+def get_championship_teams(min_mk, max_mk):
+    data = fetch_query("championship_teams", f"meeting_key>={int(min_mk)}&meeting_key<={int(max_mk)}")
+    return pd.DataFrame(data) if data else pd.DataFrame()
+
+@st.cache_data(ttl=3600)
+def get_season_driver_map(race_session_keys):
+    """Build driver_number -> info dict from the latest (and earliest) race sessions."""
+    dmap = {}
+    keys_to_check = []
+    if race_session_keys:
+        keys_to_check.append(int(race_session_keys[-1]))
+        if len(race_session_keys) > 1:
+            keys_to_check.append(int(race_session_keys[0]))
+        if len(race_session_keys) > 2:
+            keys_to_check.append(int(race_session_keys[len(race_session_keys) // 2]))
+    for sk in keys_to_check:
+        df = get_drivers(sk)
+        if df.empty:
+            continue
+        for _, r in df.iterrows():
+            num = int(r["driver_number"])
+            if num not in dmap:
+                tc = str(r.get("team_colour") or "").lstrip("#")
+                color = f"#{tc}" if len(tc) == 6 else driver_color(r.get("team_name", ""))
+                dmap[num] = {
+                    "acronym":   r.get("name_acronym", str(num)),
+                    "full_name": r.get("full_name", str(num)),
+                    "team_name": r.get("team_name", ""),
+                    "color":     color,
+                }
+    return dmap
 
 @st.cache_data(ttl=3600)
 def get_sessions(meeting_key):
@@ -228,7 +318,7 @@ st.markdown("""
   🏎️ F1 <span style='color:#e10600;'>ANALYSIS</span> DASHBOARD
 </h1>
 <p style='color:#555;font-size:13px;margin-top:2px;letter-spacing:2px;'>
-  POWERED BY OPENF1 API · 2025 / 2026 SEASONS
+  POWERED BY OPENF1 API · 2026 / 2025 SEASONS
 </p>
 """, unsafe_allow_html=True)
 st.divider()
@@ -237,29 +327,68 @@ st.divider()
 
 with st.sidebar:
     st.markdown('<div class="section-header">🗓 Session Selection</div>', unsafe_allow_html=True)
-    year = st.selectbox("Season", [2026, 2025], index=1)
-    meetings_df = get_meetings(year)
+    year = st.selectbox("Season", [2026, 2025], index=0)
+    raw_meetings_df = get_meetings(year)
 
-    if meetings_df.empty:
+    if raw_meetings_df.empty:
         st.warning(f"No data for {year} yet.")
         st.stop()
 
-    meeting_labels = meetings_df.apply(
-        lambda r: f"R{r.name+1} · {r.get('meeting_name', r.get('country_name','?'))}", axis=1
-    ).tolist()
+    season_sessions_df = get_season_sessions(year)
+    min_mk = int(raw_meetings_df["meeting_key"].min())
+    max_mk = int(raw_meetings_df["meeting_key"].max())
+    season_podiums_df = get_season_podiums(min_mk, max_mk)
+
+    # Filter out cancelled / unrun meetings that have no results
+    valid_mks = set(season_podiums_df["meeting_key"].unique()) if not season_podiums_df.empty else set(raw_meetings_df["meeting_key"].unique())
+    active_meetings_df = raw_meetings_df[raw_meetings_df["meeting_key"].isin(valid_mks)].copy()
+    if active_meetings_df.empty:
+        active_meetings_df = raw_meetings_df.copy()
+
+    # Separate Championship Grand Prix races from Pre-Season Testing
+    is_test_mask = active_meetings_df["meeting_name"].astype(str).str.contains("Testing", case=False, na=False)
+    race_meetings_df = active_meetings_df[~is_test_mask].reset_index(drop=True)
+    race_meetings_df["round_num"] = range(1, len(race_meetings_df) + 1)
+
+    include_testing = st.checkbox("Include Pre-Season Testing", value=False)
+    if include_testing:
+        test_meetings_df = active_meetings_df[is_test_mask].reset_index(drop=True)
+        test_meetings_df["round_num"] = 0
+        meetings_df = pd.concat([test_meetings_df, race_meetings_df], ignore_index=True)
+    else:
+        meetings_df = race_meetings_df.copy()
+
+    if meetings_df.empty:
+        st.warning(f"No completed races for {year} yet.")
+        st.stop()
+
+    def _fmt_meeting_label(row):
+        name = row.get("meeting_name", row.get("country_name", "?"))
+        loc = row.get("location", "")
+        date_str = str(row.get("date_start", ""))[:10]
+        rnum = int(row.get("round_num", 0))
+        if rnum == 0:
+            meta = ", ".join(p for p in [loc, date_str] if p)
+            return f"TEST · {name} ({meta})" if meta else f"TEST · {name}"
+        return f"R{rnum} · {name}"
+
+    meeting_labels = meetings_df.apply(_fmt_meeting_label, axis=1).tolist()
     meeting_idx = st.selectbox("Grand Prix", range(len(meeting_labels)),
                                format_func=lambda i: meeting_labels[i],
                                index=len(meeting_labels)-1)
     selected_meeting = meetings_df.iloc[meeting_idx]
-    meeting_key      = selected_meeting["meeting_key"]
+    meeting_key      = int(selected_meeting["meeting_key"])
     # Use location string for FastF1 lookup — avoids index mismatch when
     # calendar has gaps (pre-season tests, cancelled rounds, etc.)
     meeting_location = str(
-        selected_meeting.get("meeting_official_name",
         selected_meeting.get("meeting_name",
+        selected_meeting.get("meeting_official_name",
         selected_meeting.get("country_name", str(meeting_idx + 1)))))
 
-    sessions_df = get_sessions(meeting_key)
+    if not season_sessions_df.empty:
+        sessions_df = season_sessions_df[season_sessions_df["meeting_key"] == meeting_key].sort_values("date_start").reset_index(drop=True)
+    else:
+        sessions_df = get_sessions(meeting_key)
     if sessions_df.empty:
         st.warning("No sessions found.")
         st.stop()
@@ -293,23 +422,24 @@ with st.sidebar:
     st.markdown('<div class="section-header">🏁 Drivers</div>', unsafe_allow_html=True)
     drivers_df = get_drivers(session_key)
     if drivers_df.empty:
-        st.warning("No driver data.")
-        st.stop()
-
-    driver_labels = drivers_df.apply(
-        lambda r: f"{r.get('name_acronym','???')} — {r.get('full_name','?')}", axis=1
-    ).tolist()
-    selected_driver_indices = st.multiselect(
-        "Compare Drivers (up to 5)",
-        options=range(len(driver_labels)),
-        format_func=lambda i: driver_labels[i],
-        default=list(range(min(3, len(driver_labels)))),
-        max_selections=5,
-    )
-    if not selected_driver_indices:
-        st.info("Select at least one driver.")
-        st.stop()
-    selected_drivers = drivers_df.iloc[selected_driver_indices].reset_index(drop=True)
+        st.warning("No driver data for this session.")
+        selected_drivers = pd.DataFrame()
+    else:
+        driver_labels = drivers_df.apply(
+            lambda r: f"{r.get('name_acronym','???')} — {r.get('full_name','?')}", axis=1
+        ).tolist()
+        selected_driver_indices = st.multiselect(
+            "Compare Drivers (up to 5)",
+            options=range(len(driver_labels)),
+            format_func=lambda i: driver_labels[i],
+            default=list(range(min(3, len(driver_labels)))),
+            max_selections=5,
+        )
+        if not selected_driver_indices:
+            st.info("Select at least one driver for session analysis.")
+            selected_drivers = pd.DataFrame()
+        else:
+            selected_drivers = drivers_df.iloc[selected_driver_indices].reset_index(drop=True)
 
     st.markdown("---")
     st.markdown('<div class="section-header">⚙️ Options</div>', unsafe_allow_html=True)
@@ -330,75 +460,77 @@ with st.sidebar:
 
 # ─── LOAD LAP DATA ────────────────────────────────────────────────────────────
 
-with st.spinner("Fetching lap data…"):
-    all_laps = []
-    prog = st.progress(0)
-    for i, (_, row) in enumerate(selected_drivers.iterrows()):
-        drv_num = int(row["driver_number"])
-        laps = get_laps(session_key, drv_num)
-        if not laps.empty:
-            laps["driver_number"] = drv_num
-            laps["acronym"]       = row.get("name_acronym", str(drv_num))
-            laps["team_name"]     = row.get("team_name", "")
-            laps["team_colour"]   = row.get("team_colour", driver_color(row.get("team_name","")))
-            all_laps.append(laps)
-        prog.progress((i+1)/len(selected_drivers))
-    prog.empty()
+all_laps = []
+if not selected_drivers.empty:
+    with st.spinner("Fetching lap data…"):
+        prog = st.progress(0)
+        for i, (_, row) in enumerate(selected_drivers.iterrows()):
+            drv_num = int(row["driver_number"])
+            laps = get_laps(session_key, drv_num)
+            if not laps.empty:
+                laps["driver_number"] = drv_num
+                laps["acronym"]       = row.get("name_acronym", str(drv_num))
+                laps["team_name"]     = row.get("team_name", "")
+                laps["team_colour"]   = row.get("team_colour", driver_color(row.get("team_name","")))
+                all_laps.append(laps)
+            prog.progress((i+1)/len(selected_drivers))
+        prog.empty()
 
-if not all_laps:
-    st.error("No lap data found.")
-    st.stop()
+if all_laps:
+    laps_df = pd.concat(all_laps, ignore_index=True)
+    for col in ["duration_sector_1","duration_sector_2","duration_sector_3","lap_duration","lap_number"]:
+        if col in laps_df.columns:
+            laps_df[col] = pd.to_numeric(laps_df[col], errors="coerce")
 
-laps_df = pd.concat(all_laps, ignore_index=True)
-for col in ["duration_sector_1","duration_sector_2","duration_sector_3","lap_duration","lap_number"]:
-    if col in laps_df.columns:
-        laps_df[col] = pd.to_numeric(laps_df[col], errors="coerce")
+    if exclude_pits:
+        laps_df = laps_df[laps_df.get("is_pit_out_lap", pd.Series(False, index=laps_df.index)) != True]
+        laps_df = laps_df[laps_df["lap_duration"].notna() & (laps_df["lap_duration"] > 0)]
 
-if exclude_pits:
-    laps_df = laps_df[laps_df.get("is_pit_out_lap", pd.Series(False, index=laps_df.index)) != True]
-    laps_df = laps_df[laps_df["lap_duration"].notna() & (laps_df["lap_duration"] > 0)]
-
-# Tyre compound
-stints_df = get_stints(session_key) if show_tyre else pd.DataFrame()
-if show_tyre and not stints_df.empty:
-    stints_df["driver_number"] = pd.to_numeric(stints_df["driver_number"], errors="coerce")
-    def _compound(row):
-        ds = stints_df[stints_df["driver_number"] == row["driver_number"]]
-        for _, st_ in ds.iterrows():
-            if st_.get("lap_start",0) <= row["lap_number"] <= st_.get("lap_end",9999):
-                return st_.get("compound","UNKNOWN")
-        return "UNKNOWN"
-    laps_df["compound"] = laps_df.apply(_compound, axis=1)
+    # Tyre compound
+    stints_df = get_stints(session_key) if show_tyre else pd.DataFrame()
+    if show_tyre and not stints_df.empty:
+        stints_df["driver_number"] = pd.to_numeric(stints_df["driver_number"], errors="coerce")
+        def _compound(row):
+            ds = stints_df[stints_df["driver_number"] == row["driver_number"]]
+            for _, st_ in ds.iterrows():
+                if st_.get("lap_start",0) <= row["lap_number"] <= st_.get("lap_end",9999):
+                    return st_.get("compound","UNKNOWN")
+            return "UNKNOWN"
+        laps_df["compound"] = laps_df.apply(_compound, axis=1)
+    else:
+        laps_df["compound"] = "UNKNOWN"
 else:
-    laps_df["compound"] = "UNKNOWN"
+    laps_df = pd.DataFrame()
 
 # ─── SUMMARY METRICS ──────────────────────────────────────────────────────────
 
-st.markdown(f"""
-<div class='section-header'>📊 {selected_meeting.get('meeting_name','').upper()} · {session_type.upper()}</div>
-""", unsafe_allow_html=True)
+if not selected_drivers.empty and all_laps:
+    st.markdown(f"""
+    <div class='section-header'>📊 {selected_meeting.get('meeting_name','').upper()} · {session_type.upper()}</div>
+    """, unsafe_allow_html=True)
 
-mcols = st.columns(len(selected_drivers))
-for i, (_, drv) in enumerate(selected_drivers.iterrows()):
-    dl = laps_df[laps_df["acronym"] == drv.get("name_acronym")]
-    color = f"#{str(drv.get('team_colour','ffffff')).lstrip('#')}"
-    with mcols[i]:
-        st.markdown(f"""
-        <div class='metric-card' style='border-top:3px solid {color};'>
-          <div style='font-size:17px;font-weight:900;color:{color};letter-spacing:2px;'>{drv.get('name_acronym','???')}</div>
-          <div style='font-size:11px;color:#555;margin-bottom:8px;'>{drv.get('team_name','')}</div>
-          <div class='metric-label'>Best Lap</div>
-          <div class='metric-value'>{fmt_time(dl['lap_duration'].min() if not dl.empty else None)}</div>
-          <div style='margin-top:8px;display:flex;justify-content:space-around;'>
-            {''.join(f"<div><div class='metric-label'>S{j+1}</div><div style='font-family:monospace;font-size:12px;color:#ccc;'>{fmt_time(dl[f'duration_sector_{j+1}'].min() if f'duration_sector_{j+1}' in dl else None)}</div></div>" for j in range(3))}
-          </div>
-        </div>""", unsafe_allow_html=True)
+    mcols = st.columns(len(selected_drivers))
+    for i, (_, drv) in enumerate(selected_drivers.iterrows()):
+        dl = laps_df[laps_df["acronym"] == drv.get("name_acronym")]
+        color = f"#{str(drv.get('team_colour','ffffff')).lstrip('#')}"
+        with mcols[i]:
+            st.markdown(f"""
+            <div class='metric-card' style='border-top:3px solid {color};'>
+              <div style='font-size:17px;font-weight:900;color:{color};letter-spacing:2px;'>{drv.get('name_acronym','???')}</div>
+              <div style='font-size:11px;color:#555;margin-bottom:8px;'>{drv.get('team_name','')}</div>
+              <div class='metric-label'>Best Lap</div>
+              <div class='metric-value'>{fmt_time(dl['lap_duration'].min() if not dl.empty else None)}</div>
+              <div style='margin-top:8px;display:flex;justify-content:space-around;'>
+                {''.join(f"<div><div class='metric-label'>S{j+1}</div><div style='font-family:monospace;font-size:12px;color:#ccc;'>{fmt_time(dl[f'duration_sector_{j+1}'].min() if f'duration_sector_{j+1}' in dl else None)}</div></div>" for j in range(3))}
+              </div>
+            </div>""", unsafe_allow_html=True)
 
-st.markdown("<br>", unsafe_allow_html=True)
+    st.markdown("<br>", unsafe_allow_html=True)
 
 # ─── TABS ─────────────────────────────────────────────────────────────────────
 
-tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs([
+tab_season, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs([
+    f"🏆 {year} Season",
     "📈 Lap Times",
     "🔵 Sector Breakdown",
     "⚡ Sector Delta",
@@ -415,7 +547,293 @@ sectors      = ["duration_sector_1","duration_sector_2","duration_sector_3"]
 sector_labels = ["Sector 1","Sector 2","Sector 3"]
 
 def drv_color_str(drv_row):
-    return f"#{str(drv_row.get('team_colour','ffffff')).lstrip('#')}"
+    tc = str(drv_row.get("team_colour") or "").lstrip("#")
+    if len(tc) == 6:
+        return f"#{tc}"
+    return driver_color(drv_row.get("team_name", ""))
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TAB 0 — SEASON OVERVIEW (ALL RACES, RESULTS & CHAMPIONSHIP STANDINGS)
+# ══════════════════════════════════════════════════════════════════════════════
+with tab_season:
+    st.markdown(f'<div class="section-header">🏆 {year} Season Overview — All {len(race_meetings_df)} Races</div>',
+                unsafe_allow_html=True)
+
+    # Identify Race, Qualifying, and Sprint session keys per meeting
+    race_sk_by_mk = {}
+    qual_sk_by_mk = {}
+    sprint_sk_by_mk = {}
+    if not season_sessions_df.empty:
+        for _, srow in season_sessions_df.iterrows():
+            mk_i = int(srow["meeting_key"])
+            sk_i = int(srow["session_key"])
+            sn_i = str(srow.get("session_name", ""))
+            if sn_i == "Race":
+                race_sk_by_mk[mk_i] = sk_i
+            elif sn_i == "Qualifying":
+                qual_sk_by_mk[mk_i] = sk_i
+            elif sn_i == "Sprint":
+                sprint_sk_by_mk[mk_i] = sk_i
+
+    ordered_race_sks = [race_sk_by_mk[int(m["meeting_key"])] for _, m in race_meetings_df.iterrows()
+                        if int(m["meeting_key"]) in race_sk_by_mk]
+    season_drv_map = get_season_driver_map(tuple(ordered_race_sks))
+
+    def _drv_label(num):
+        if pd.isna(num):
+            return "—"
+        info = season_drv_map.get(int(num))
+        if info:
+            return f"{info['acronym']} ({info['team_name']})" if info["team_name"] else info["acronym"]
+        return f"#{int(num)}"
+
+    def _drv_short(num):
+        if pd.isna(num):
+            return "—"
+        info = season_drv_map.get(int(num))
+        return info["acronym"] if info else f"#{int(num)}"
+
+    # Build lookup: (session_key, position) -> driver_number
+    podium_lookup = {}
+    if not season_podiums_df.empty:
+        for _, pr in season_podiums_df.iterrows():
+            if pd.notna(pr.get("session_key")) and pd.notna(pr.get("position")) and pd.notna(pr.get("driver_number")):
+                podium_lookup[(int(pr["session_key"]), int(pr["position"]))] = int(pr["driver_number"])
+
+    # Build full race calendar table
+    cal_rows = []
+    win_counts = {}
+    for _, m in race_meetings_df.iterrows():
+        mk_i = int(m["meeting_key"])
+        r_sk = race_sk_by_mk.get(mk_i)
+        q_sk = qual_sk_by_mk.get(mk_i)
+        sp_sk = sprint_sk_by_mk.get(mk_i)
+
+        p1 = podium_lookup.get((r_sk, 1)) if r_sk else None
+        p2 = podium_lookup.get((r_sk, 2)) if r_sk else None
+        p3 = podium_lookup.get((r_sk, 3)) if r_sk else None
+        pole = podium_lookup.get((q_sk, 1)) if q_sk else None
+        sp_win = podium_lookup.get((sp_sk, 1)) if sp_sk else None
+
+        if p1 is not None:
+            win_counts[p1] = win_counts.get(p1, 0) + 1
+
+        date_str = str(m.get("date_start", ""))[:10]
+        cal_rows.append({
+            "Round": f"R{int(m['round_num'])}",
+            "Grand Prix": m.get("meeting_name", "?"),
+            "Location": m.get("location", m.get("country_name", "?")),
+            "Date": date_str,
+            "Pole": _drv_short(pole) if pole is not None else "—",
+            "Winner (P1)": _drv_label(p1) if p1 is not None else "—",
+            "P2": _drv_short(p2) if p2 is not None else "—",
+            "P3": _drv_short(p3) if p3 is not None else "—",
+            "Sprint": _drv_short(sp_win) if sp_win is not None else "—",
+        })
+    cal_df = pd.DataFrame(cal_rows)
+
+    # Championship standings data
+    champ_drv_df = get_championship_drivers(min_mk, max_mk)
+    champ_team_df = get_championship_teams(min_mk, max_mk)
+
+    # Compute final standings from the latest completed race session
+    last_race_sk = ordered_race_sks[-1] if ordered_race_sks else None
+    wdc_final = pd.DataFrame()
+    if not champ_drv_df.empty and last_race_sk is not None:
+        wdc_final = champ_drv_df[champ_drv_df["session_key"] == last_race_sk].copy()
+        if wdc_final.empty:
+            wdc_final = champ_drv_df.sort_values("session_key").drop_duplicates("driver_number", keep="last").copy()
+        wdc_final["position_current"] = pd.to_numeric(wdc_final["position_current"], errors="coerce")
+        wdc_final["points_current"] = pd.to_numeric(wdc_final["points_current"], errors="coerce")
+        wdc_final = wdc_final.dropna(subset=["position_current"]).sort_values("position_current").reset_index(drop=True)
+
+    wcc_final = pd.DataFrame()
+    if not champ_team_df.empty and last_race_sk is not None:
+        wcc_final = champ_team_df[champ_team_df["session_key"] == last_race_sk].copy()
+        if wcc_final.empty:
+            wcc_final = champ_team_df.sort_values("session_key").drop_duplicates("team_name", keep="last").copy()
+        wcc_final["position_current"] = pd.to_numeric(wcc_final["position_current"], errors="coerce")
+        wcc_final["points_current"] = pd.to_numeric(wcc_final["points_current"], errors="coerce")
+        wcc_final = wcc_final.dropna(subset=["position_current"]).sort_values("position_current").reset_index(drop=True)
+
+    # Top KPI cards
+    k1, k2, k3, k4 = st.columns(4)
+    k1.markdown(
+        f"<div class='metric-card' style='border-top:3px solid #e10600;'>"
+        f"<div class='metric-label'>Races Completed</div>"
+        f"<div class='metric-value'>{len(race_meetings_df)}</div>"
+        f"<div style='font-size:11px;color:#777;'>{year} Championship</div></div>",
+        unsafe_allow_html=True)
+
+    if not wdc_final.empty:
+        top_d_num = int(wdc_final.iloc[0]["driver_number"])
+        top_d_pts = wdc_final.iloc[0]["points_current"]
+        top_d_info = season_drv_map.get(top_d_num, {"acronym": f"#{top_d_num}", "full_name": f"#{top_d_num}", "team_name": "", "color": "#fff"})
+        k2.markdown(
+            f"<div class='metric-card' style='border-top:3px solid {top_d_info['color']};'>"
+            f"<div class='metric-label'>Drivers' Leader</div>"
+            f"<div class='metric-value' style='color:{top_d_info['color']};'>{top_d_info['acronym']}</div>"
+            f"<div style='font-size:11px;color:#aaa;'>{top_d_info['full_name']} · {top_d_pts:.0f} pts</div></div>",
+            unsafe_allow_html=True)
+    else:
+        k2.markdown("<div class='metric-card'><div class='metric-label'>Drivers' Leader</div><div class='metric-value'>—</div></div>", unsafe_allow_html=True)
+
+    if not wcc_final.empty:
+        top_t_name = str(wcc_final.iloc[0]["team_name"])
+        top_t_pts = wcc_final.iloc[0]["points_current"]
+        top_t_col = driver_color(top_t_name)
+        k3.markdown(
+            f"<div class='metric-card' style='border-top:3px solid {top_t_col};'>"
+            f"<div class='metric-label'>Constructors' Leader</div>"
+            f"<div class='metric-value' style='font-size:17px;color:{top_t_col};'>{top_t_name}</div>"
+            f"<div style='font-size:11px;color:#aaa;'>{top_t_pts:.0f} pts</div></div>",
+            unsafe_allow_html=True)
+    else:
+        k3.markdown("<div class='metric-card'><div class='metric-label'>Constructors' Leader</div><div class='metric-value'>—</div></div>", unsafe_allow_html=True)
+
+    k4.markdown(
+        f"<div class='metric-card' style='border-top:3px solid #ffcc00;'>"
+        f"<div class='metric-label'>Different Winners</div>"
+        f"<div class='metric-value'>{len(win_counts)}</div>"
+        f"<div style='font-size:11px;color:#777;'>across {sum(win_counts.values())} Grands Prix</div></div>",
+        unsafe_allow_html=True)
+
+    st.markdown("<br>", unsafe_allow_html=True)
+
+    # Full Race Calendar & Results Table
+    st.markdown(f'<div class="section-header">🗓 {year} Race Calendar & Results</div>', unsafe_allow_html=True)
+    st.caption("Select any Grand Prix in the sidebar to inspect full lap times, sectors, telemetry, strategy, team radio, and corner analysis.")
+    st.dataframe(cal_df, use_container_width=True, hide_index=True, height=min(620, 42 * len(cal_df) + 38))
+    st.download_button(f"⬇️ Export {year} race calendar (CSV)", cal_df.to_csv(index=False),
+                       file_name=f"f1_{year}_calendar_results.csv", mime="text/csv")
+
+    # Race Wins Breakdown
+    if win_counts:
+        st.markdown('<div class="section-header" style="margin-top:16px;">🏁 Grand Prix Wins by Driver</div>', unsafe_allow_html=True)
+        win_items = sorted(win_counts.items(), key=lambda kv: kv[1], reverse=True)
+        w_names = [f"{season_drv_map.get(n, {}).get('acronym', f'#{n}')} — {season_drv_map.get(n, {}).get('full_name', '')}".strip(" —") for n, _ in win_items]
+        w_vals = [cnt for _, cnt in win_items]
+        w_cols = [season_drv_map.get(n, {}).get("color", "#e10600") for n, _ in win_items]
+        fig_wins = go.Figure(go.Bar(
+            x=w_vals, y=w_names, orientation="h",
+            marker_color=w_cols, marker_line=dict(color="#000", width=1),
+            text=w_vals, textposition="outside",
+            hovertemplate="<b>%{y}</b><br>Wins: %{x}<extra></extra>",
+        ))
+        fig_wins.update_layout(
+            template="plotly_dark", paper_bgcolor="#0d0d0f", plot_bgcolor="#13131a",
+            font=dict(family="Exo 2", color="#ccc"),
+            xaxis=dict(title="Race Wins", dtick=1, gridcolor="#222"),
+            yaxis=dict(autorange="reversed"),
+            height=max(220, 38 * len(win_items) + 60),
+            margin=dict(l=10, r=30, t=15, b=10),
+        )
+        st.plotly_chart(fig_wins, use_container_width=True)
+
+    # Championship Standings Tables
+    if not wdc_final.empty or not wcc_final.empty:
+        st.markdown(f'<div class="section-header" style="margin-top:16px;">🏆 {year} Championship Standings</div>', unsafe_allow_html=True)
+        sc_left, sc_right = st.columns(2)
+        with sc_left:
+            st.markdown("**Drivers' Championship (WDC)**")
+            if not wdc_final.empty:
+                wdc_tbl = pd.DataFrame([{
+                    "Pos": int(r["position_current"]),
+                    "Driver": season_drv_map.get(int(r["driver_number"]), {}).get("acronym", f"#{int(r['driver_number'])}"),
+                    "Name": season_drv_map.get(int(r["driver_number"]), {}).get("full_name", f"#{int(r['driver_number'])}"),
+                    "Team": season_drv_map.get(int(r["driver_number"]), {}).get("team_name", ""),
+                    "Wins": win_counts.get(int(r["driver_number"]), 0),
+                    "Points": float(r["points_current"]),
+                } for _, r in wdc_final.iterrows()])
+                st.dataframe(wdc_tbl, use_container_width=True, hide_index=True, height=460)
+        with sc_right:
+            st.markdown("**Constructors' Championship (WCC)**")
+            if not wcc_final.empty:
+                wcc_tbl = pd.DataFrame([{
+                    "Pos": int(r["position_current"]),
+                    "Constructor": r["team_name"],
+                    "Points": float(r["points_current"]),
+                } for _, r in wcc_final.iterrows()])
+                st.dataframe(wcc_tbl, use_container_width=True, hide_index=True, height=460)
+
+    # Championship Points Progression Charts
+    if not champ_drv_df.empty and race_sk_by_mk:
+        st.markdown(f'<div class="section-header" style="margin-top:16px;">📈 {year} Championship Points Progression</div>', unsafe_allow_html=True)
+        sk_to_round = {race_sk_by_mk[int(m["meeting_key"])]: f"R{int(m['round_num'])}"
+                       for _, m in race_meetings_df.iterrows() if int(m["meeting_key"]) in race_sk_by_mk}
+        sk_to_rnum = {race_sk_by_mk[int(m["meeting_key"])]: int(m["round_num"])
+                      for _, m in race_meetings_df.iterrows() if int(m["meeting_key"]) in race_sk_by_mk}
+
+        prog_c1, prog_c2 = st.columns(2)
+        with prog_c1:
+            drv_prog = champ_drv_df[champ_drv_df["session_key"].isin(sk_to_round)].copy()
+            drv_prog["round_num"] = drv_prog["session_key"].map(sk_to_rnum)
+            drv_prog["round_lbl"] = drv_prog["session_key"].map(sk_to_round)
+            drv_prog["points_current"] = pd.to_numeric(drv_prog["points_current"], errors="coerce")
+            top10_nums = wdc_final["driver_number"].astype(int).head(10).tolist() if not wdc_final.empty else []
+            fig_wdc = go.Figure()
+            for dnum in top10_nums:
+                sub = drv_prog[drv_prog["driver_number"] == dnum].sort_values("round_num")
+                if sub.empty:
+                    continue
+                dinfo = season_drv_map.get(dnum, {"acronym": f"#{dnum}", "color": "#fff"})
+                fig_wdc.add_trace(go.Scatter(
+                    x=sub["round_lbl"], y=sub["points_current"],
+                    mode="lines+markers", name=dinfo["acronym"],
+                    line=dict(color=dinfo["color"], width=2),
+                    marker=dict(size=4),
+                    hovertemplate=f"<b>{dinfo['acronym']}</b> %{{x}}: %{{y:.0f}} pts<extra></extra>",
+                ))
+            fig_wdc.update_layout(
+                title=dict(text="Top 10 Drivers", font=dict(size=13, color="#ccc")),
+                template="plotly_dark", paper_bgcolor="#0d0d0f", plot_bgcolor="#13131a",
+                font=dict(family="Exo 2", color="#ccc"),
+                xaxis=dict(title="Round", gridcolor="#222"),
+                yaxis=dict(title="Points", gridcolor="#222"),
+                legend=dict(bgcolor="#0d0d0f", bordercolor="#333", borderwidth=1),
+                hovermode="x unified", height=400, margin=dict(l=10, r=10, t=35, b=10),
+            )
+            st.plotly_chart(fig_wdc, use_container_width=True)
+
+        with prog_c2:
+            if not champ_team_df.empty:
+                team_prog = champ_team_df[champ_team_df["session_key"].isin(sk_to_round)].copy()
+                team_prog["round_num"] = team_prog["session_key"].map(sk_to_rnum)
+                team_prog["round_lbl"] = team_prog["session_key"].map(sk_to_round)
+                team_prog["points_current"] = pd.to_numeric(team_prog["points_current"], errors="coerce")
+                team_order = wcc_final["team_name"].tolist() if not wcc_final.empty else team_prog["team_name"].unique().tolist()
+                fig_wcc = go.Figure()
+                for tname in team_order:
+                    sub = team_prog[team_prog["team_name"] == tname].sort_values("round_num")
+                    if sub.empty:
+                        continue
+                    tcol = driver_color(tname)
+                    fig_wcc.add_trace(go.Scatter(
+                        x=sub["round_lbl"], y=sub["points_current"],
+                        mode="lines+markers", name=tname,
+                        line=dict(color=tcol, width=2),
+                        marker=dict(size=4),
+                        hovertemplate=f"<b>{tname}</b> %{{x}}: %{{y:.0f}} pts<extra></extra>",
+                    ))
+                fig_wcc.update_layout(
+                    title=dict(text="Constructors", font=dict(size=13, color="#ccc")),
+                    template="plotly_dark", paper_bgcolor="#0d0d0f", plot_bgcolor="#13131a",
+                    font=dict(family="Exo 2", color="#ccc"),
+                    xaxis=dict(title="Round", gridcolor="#222"),
+                    yaxis=dict(title="Points", gridcolor="#222"),
+                    legend=dict(bgcolor="#0d0d0f", bordercolor="#333", borderwidth=1),
+                    hovermode="x unified", height=400, margin=dict(l=10, r=10, t=35, b=10),
+                )
+                st.plotly_chart(fig_wcc, use_container_width=True)
+
+# ── Stop session-comparison tabs cleanly if no drivers or raw laps loaded ─────
+if selected_drivers.empty or not all_laps:
+    _session_msg = ("Select at least one driver in the sidebar to view session analysis."
+                    if selected_drivers.empty else "No lap data found for the selected drivers in this session.")
+    for _t in (tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9):
+        with _t:
+            st.info(_session_msg)
+    st.stop()
 
 # ══════════════════════════════════════════════════════════════════════════════
 # TAB 1 — LAP TIMES
@@ -620,15 +1038,15 @@ with tab4:
                                     get_qual_segments)
 
         # ── Source badge ──────────────────────────────────────────────────
-        if fastf1_available():
+        if fastf1_available(year, meeting_location, session_type):
             st.success("⚡ FastF1 active — distance-aligned 240 Hz telemetry")
         else:
-            st.info("📡 OpenF1 only — install fastf1 for higher-quality telemetry")
+            st.info("📡 OpenF1 telemetry active — GPS & car data (distance-aligned in meters)")
 
         is_qual = SESSION_LAP_COUNTS.get(session_type, "medium") == "low"
 
         # ── Q segment selector (qual sessions only) ───────────────────────
-        if is_qual and DATA_LAYER_AVAILABLE and fastf1_available():
+        if is_qual and DATA_LAYER_AVAILABLE and fastf1_available(year, meeting_location, "Qualifying"):
             avail_segs = get_qual_segments(year, meeting_location)
             q_seg_sel  = st.radio("Q Segment", avail_segs, horizontal=True, key="q_seg")
         else:
@@ -727,9 +1145,14 @@ with tab4:
                 td = fetch_lap_telemetry(s_key, drv["driver_number"], lap_num, laps_df)
                 if not td.empty:
                     td["source"] = "openf1"
-                    _dx = np.diff(pd.to_numeric(td.get("x", pd.Series(dtype=float)), errors="coerce").fillna(0).values, prepend=0)
-                    _dy = np.diff(pd.to_numeric(td.get("y", pd.Series(dtype=float)), errors="coerce").fillna(0).values, prepend=0)
-                    td["distance"] = np.cumsum(np.sqrt(_dx**2 + _dy**2))
+                    _xv = pd.to_numeric(td.get("x", pd.Series(dtype=float)), errors="coerce").ffill().bfill().fillna(0).values
+                    _yv = pd.to_numeric(td.get("y", pd.Series(dtype=float)), errors="coerce").ffill().bfill().fillna(0).values
+                    if len(_xv) > 0:
+                        _dx = np.diff(_xv, prepend=_xv[0])
+                        _dy = np.diff(_yv, prepend=_yv[0])
+                        td["distance"] = np.cumsum(np.sqrt(_dx**2 + _dy**2)) / 10.0
+                    else:
+                        td["distance"] = np.array([], dtype=float)
                     result[drv["acronym"]] = td
             return result
 
@@ -890,8 +1313,9 @@ with tab5:
                     hovertemplate=f"<b>{acr}</b><br>P%{{y}}<extra></extra>",
                 ))
 
-            fig_pos.update_yaxes(autorange="reversed", title="Position",
-                                 tickvals=list(range(1,21)), gridcolor="#222")
+            max_pos = max(22, int(pos_df["position"].max()) if pos_df["position"].notna().any() else 22)
+            fig_pos.update_yaxes(range=[max_pos + 0.5, 0.5], title="Position",
+                                 tickvals=list(range(1, max_pos + 1)), gridcolor="#222")
             fig_pos.update_xaxes(title="Time", gridcolor="#222")
             fig_pos.update_layout(
                 template="plotly_dark", paper_bgcolor="#0d0d0f", plot_bgcolor="#13131a",
@@ -987,8 +1411,14 @@ with tab6:
                 pit_filt = pit_df[pit_df["acronym"].isin(selected_acronyms)]
                 if not pit_filt.empty:
                     st.markdown('<div class="section-header">Pit Stop Times</div>', unsafe_allow_html=True)
-                    pit_display = pit_filt[["acronym","lap_number","stop_duration","lane_duration"]].copy()
-                    pit_display.columns = ["Driver","Lap","Stop (s)","Lane (s)"]
+                    pit_cols = [c for c in ["acronym","lap_number","stop_duration","lane_duration","pit_duration"] if c in pit_filt.columns]
+                    if "lane_duration" in pit_cols and "pit_duration" in pit_cols:
+                        pit_cols.remove("pit_duration")
+                    pit_display = pit_filt[pit_cols].copy().rename(columns={
+                        "acronym": "Driver", "lap_number": "Lap",
+                        "stop_duration": "Stop (s)", "lane_duration": "Lane (s)",
+                        "pit_duration": "Pit (s)",
+                    })
                     pit_display = pit_display.sort_values(["Driver","Lap"])
                     st.dataframe(pit_display, use_container_width=True, hide_index=True)
 
@@ -1055,23 +1485,26 @@ with tab8:
     display_cols = ["acronym","lap_number","lap_duration","duration_sector_1",
                     "duration_sector_2","duration_sector_3","compound"]
     avail_cols = [c for c in display_cols if c in laps_df.columns]
-    table_df   = laps_df[avail_cols].copy().rename(columns={
+    raw_table = laps_df[avail_cols].copy().rename(columns={
         "acronym":"Driver","lap_number":"Lap","lap_duration":"Lap Time",
         "duration_sector_1":"S1","duration_sector_2":"S2",
         "duration_sector_3":"S3","compound":"Tyre",
     })
+
+    fc, sc = st.columns(2)
+    with fc:
+        fd = st.multiselect("Filter driver", raw_table["Driver"].unique().tolist(),
+                            default=raw_table["Driver"].unique().tolist())
+    with sc:
+        sort_options = [c for c in ["Lap","Lap Time","S1","S2","S3"] if c in raw_table.columns]
+        sort_by = st.selectbox("Sort by", sort_options, index=0, key="sort_by")
+
+    raw_table = raw_table[raw_table["Driver"].isin(fd)].sort_values(sort_by, na_position="last")
+    table_df = raw_table.copy()
     for tc in ["Lap Time","S1","S2","S3"]:
         if tc in table_df.columns:
             table_df[tc] = table_df[tc].apply(fmt_time)
 
-    fc, sc = st.columns(2)
-    with fc:
-        fd = st.multiselect("Filter driver", table_df["Driver"].unique().tolist(),
-                            default=table_df["Driver"].unique().tolist())
-    with sc:
-        st.selectbox("Sort by", ["Lap","Lap Time","S1","S2","S3"], index=0, key="sort_by")
-
-    table_df = table_df[table_df["Driver"].isin(fd)]
     st.dataframe(table_df, use_container_width=True, height=500, hide_index=True)
     st.download_button("⬇️ Export table (CSV)", table_df.to_csv(index=False),
                        file_name=f"f1_table_{session_key}.csv", mime="text/csv")
@@ -1085,8 +1518,6 @@ with tab9:
 
     if not DATA_LAYER_AVAILABLE:
         st.error("data_layer.py not found.")
-    elif not fastf1_available():
-        st.warning("Corner analysis requires FastF1. Run `pip install fastf1` and restart.")
     else:
         from data_layer import (get_qual_best_telemetry, get_qual_segments,
                                 detect_corners, corner_stats, get_delta_to_ref,
@@ -1096,25 +1527,26 @@ with tab9:
         is_qual_ca = SESSION_LAP_COUNTS.get(session_type, "medium") == "low"
 
         st.info(
-            "Uses each driver's **fastest lap** in the selected segment. "
+            "Uses each driver's **fastest lap** in the selected session/segment. "
             "Corners detected via track curvature. "
             "Line overlay is indicative (±2m GPS accuracy); speed/delta data is exact."
         )
 
         # ── Segment + driver colour map ───────────────────────────────────
-        ca_segs = get_qual_segments(year, meeting_location) if is_qual_ca else ["Best"]
+        ca_segs = get_qual_segments(year, meeting_location) if (is_qual_ca and fastf1_available(year, meeting_location, "Qualifying")) else ["Best"]
         ca_seg  = st.radio("Lap source", ca_segs, horizontal=True, key="ca_seg")
         drv_colors_ca = {r.get("name_acronym"): drv_color_str(r) for _, r in selected_drivers.iterrows()}
 
         # ── Fetch best lap telemetry per driver ───────────────────────────
         @st.cache_data(ttl=3600, show_spinner=False)
-        def _ca_tel(yr, rnd, s_key, seg, drv_json, _h):
+        def _ca_tel(yr, rnd, sname, s_key, seg, drv_json, _h):
             import json as _j
             result = {}
             for drv in _j.loads(drv_json):
                 tel, lap_t, lap_num = get_qual_best_telemetry(
                     drv["acronym"], seg, yr, rnd,
-                    s_key, drv["driver_number"], laps_df)
+                    s_key, drv["driver_number"], laps_df,
+                    session_name=sname)
                 if not tel.empty:
                     tel = tel.copy()
                     tel["_lap_time"] = lap_t
@@ -1128,7 +1560,7 @@ with tab9:
         ])
 
         with st.spinner("Fetching lap telemetry for corner analysis…"):
-            ca_tel = _ca_tel(year, meeting_location, session_key, ca_seg, ca_drv_json, len(laps_df))
+            ca_tel = _ca_tel(year, meeting_location, session_type, session_key, ca_seg, ca_drv_json, len(laps_df))
 
         # Strip helper cols
         ca_clean = {}
@@ -1136,246 +1568,246 @@ with tab9:
             ca_clean[acr] = td.drop(columns=[c for c in ["_lap_time","_lap_num"] if c in td.columns])
 
         if not ca_clean:
-            st.warning("No telemetry loaded. Check that FastF1 has indexed this session.")
-            st.stop()
+            st.warning("No telemetry loaded for this session. Try another session or driver.")
+        else:
+            # ── Detect corners from fastest driver's lap ───────────────────
+            ref_drv_ca = list(ca_clean.keys())[0]
+            ref_tel_ca = ca_clean[ref_drv_ca]
 
-        # ── Detect corners from fastest driver's lap ───────────────────────
-        ref_drv_ca = list(ca_clean.keys())[0]
-        ref_tel_ca = ca_clean[ref_drv_ca]
+            @st.cache_data(ttl=3600, show_spinner=False)
+            def _detect(s_key, ref_d, tel_len, _h):
+                return detect_corners(ref_tel_ca)
 
-        @st.cache_data(ttl=3600, show_spinner=False)
-        def _detect(tel_json_hash, _h):
-            return detect_corners(ref_tel_ca)
+            corners_df = _detect(session_key, ref_drv_ca, len(ref_tel_ca), len(laps_df))
 
-        corners_df = _detect(str(len(ref_tel_ca)), len(laps_df))
+            if corners_df.empty:
+                st.warning("Could not detect corners from this telemetry. "
+                           "Try a different session or driver.")
+            else:
 
-        if corners_df.empty:
-            st.warning("Could not detect corners from this telemetry. "
-                       "Try a different session or driver.")
-            st.stop()
+                # ── Lap time header strip ─────────────────────────────────────────
+                lt_cols = st.columns(len(ca_tel))
+                for ci, (acr, td) in enumerate(ca_tel.items()):
+                    c   = drv_colors_ca.get(acr, "#fff")
+                    lt  = fmt_time(td["_lap_time"].iloc[0]) if "_lap_time" in td.columns and td["_lap_time"].iloc[0] else "—"
+                    lt_cols[ci].markdown(
+                        f"<div class='metric-card' style='border-top:3px solid {c};'>"
+                        f"<div class='metric-label' style='color:{c};'>{acr}</div>"
+                        f"<div class='metric-value' style='font-size:16px;'>{lt}</div></div>",
+                        unsafe_allow_html=True)
 
-        # ── Lap time header strip ─────────────────────────────────────────
-        lt_cols = st.columns(len(ca_tel))
-        for ci, (acr, td) in enumerate(ca_tel.items()):
-            c   = drv_colors_ca.get(acr, "#fff")
-            lt  = fmt_time(td["_lap_time"].iloc[0]) if "_lap_time" in td.columns and td["_lap_time"].iloc[0] else "—"
-            lt_cols[ci].markdown(
-                f"<div class='metric-card' style='border-top:3px solid {c};'>"
-                f"<div class='metric-label' style='color:{c};'>{acr}</div>"
-                f"<div class='metric-value' style='font-size:16px;'>{lt}</div></div>",
-                unsafe_allow_html=True)
+                st.markdown("<br>", unsafe_allow_html=True)
 
-        st.markdown("<br>", unsafe_allow_html=True)
+                # ── Full-lap fastest-driver map ────────────────────────────────────
+                st.markdown('<div class="section-header">Full Lap — Fastest Driver by Sector</div>', unsafe_allow_html=True)
+                track_x_ca, track_y_ca, _ = get_track_outline(
+                    year, meeting_location, session_type, session_key,
+                    int(selected_drivers.iloc[0]["driver_number"]), laps_df)
+                full_map = build_fastest_driver_map(ca_clean, drv_colors_ca, track_x_ca, track_y_ca)
+                st.plotly_chart(full_map, use_container_width=True)
 
-        # ── Full-lap fastest-driver map ────────────────────────────────────
-        st.markdown('<div class="section-header">Full Lap — Fastest Driver by Sector</div>', unsafe_allow_html=True)
-        track_x_ca, track_y_ca, _ = get_track_outline(
-            year, meeting_location, session_type, session_key,
-            int(selected_drivers.iloc[0]["driver_number"]), laps_df)
-        full_map = build_fastest_driver_map(ca_clean, drv_colors_ca, track_x_ca, track_y_ca)
-        st.plotly_chart(full_map, use_container_width=True)
+                # ── Corner summary table ──────────────────────────────────────────
+                st.markdown('<div class="section-header">Corner-by-Corner Summary</div>', unsafe_allow_html=True)
+                stats_df = corner_stats(ca_clean, corners_df)
 
-        # ── Corner summary table ──────────────────────────────────────────
-        st.markdown('<div class="section-header">Corner-by-Corner Summary</div>', unsafe_allow_html=True)
-        stats_df = corner_stats(ca_clean, corners_df)
+                if not stats_df.empty:
+                    # Pivot to wide: one row per corner, columns per driver
+                    pivot = stats_df.pivot(index="corner_num", columns="driver",
+                                           values=["apex_speed_kmh","brake_dist_before_apex_m",
+                                                   "throttle_dist_after_apex_m","time_in_corner_s"])
+                    pivot.columns = [f"{drv} {metric.replace('_',' ')}" for metric, drv in pivot.columns]
+                    pivot = pivot.reset_index().rename(columns={"corner_num": "Corner"})
 
-        if not stats_df.empty:
-            # Pivot to wide: one row per corner, columns per driver
-            pivot = stats_df.pivot(index="corner_num", columns="driver",
-                                   values=["apex_speed_kmh","brake_dist_before_apex_m",
-                                           "throttle_dist_after_apex_m","time_in_corner_s"])
-            pivot.columns = [f"{drv} {metric.replace('_',' ')}" for metric, drv in pivot.columns]
-            pivot = pivot.reset_index().rename(columns={"corner_num": "Corner"})
+                    # Highlight fastest driver per corner (lowest time_in_corner_s)
+                    st.dataframe(pivot, use_container_width=True, hide_index=True)
 
-            # Highlight fastest driver per corner (lowest time_in_corner_s)
-            st.dataframe(pivot, use_container_width=True, hide_index=True)
+                    # Who was fastest through each corner
+                    st.markdown('<div class="section-header">Corner Wins</div>', unsafe_allow_html=True)
+                    win_cols = st.columns(min(6, len(corners_df)))
+                    for ci, (_, corner) in enumerate(corners_df.iterrows()):
+                        cnum = int(corner["corner_num"])
+                        col_i = ci % len(win_cols)
+                        corner_stats_row = stats_df[stats_df["corner_num"] == cnum]
+                        if corner_stats_row.empty:
+                            continue
+                        fastest = corner_stats_row.loc[corner_stats_row["time_in_corner_s"].idxmin()]
+                        fdrv    = fastest["driver"]
+                        ftime   = fastest["time_in_corner_s"]
+                        fcolor  = drv_colors_ca.get(fdrv, "#fff")
+                        win_cols[col_i].markdown(
+                            f"<div class='metric-card' style='border-top:2px solid {fcolor};margin-bottom:6px;'>"
+                            f"<div class='metric-label'>T{cnum}</div>"
+                            f"<div style='font-size:14px;font-weight:700;color:{fcolor};'>{fdrv}</div>"
+                            f"<div style='font-size:10px;color:#555;'>{ftime:.3f}s</div></div>",
+                            unsafe_allow_html=True)
 
-            # Who was fastest through each corner
-            st.markdown('<div class="section-header">Corner Wins</div>', unsafe_allow_html=True)
-            win_cols = st.columns(min(6, len(corners_df)))
-            for ci, (_, corner) in enumerate(corners_df.iterrows()):
-                cnum = int(corner["corner_num"])
-                col_i = ci % len(win_cols)
-                corner_stats_row = stats_df[stats_df["corner_num"] == cnum]
-                if corner_stats_row.empty:
-                    continue
-                fastest = corner_stats_row.loc[corner_stats_row["time_in_corner_s"].idxmin()]
-                fdrv    = fastest["driver"]
-                ftime   = fastest["time_in_corner_s"]
-                fcolor  = drv_colors_ca.get(fdrv, "#fff")
-                win_cols[col_i].markdown(
-                    f"<div class='metric-card' style='border-top:2px solid {fcolor};margin-bottom:6px;'>"
-                    f"<div class='metric-label'>T{cnum}</div>"
-                    f"<div style='font-size:14px;font-weight:700;color:{fcolor};'>{fdrv}</div>"
-                    f"<div style='font-size:10px;color:#555;'>{ftime:.3f}s</div></div>",
-                    unsafe_allow_html=True)
+                # ── Individual corner deep dive ────────────────────────────────────
+                st.markdown('<div class="section-header">Individual Corner Deep Dive</div>', unsafe_allow_html=True)
+                corner_nums  = corners_df["corner_num"].tolist()
+                corner_labels = [f"T{n}  ({corners_df.loc[corners_df['corner_num']==n,'length_m'].values[0]:.0f}m)"
+                                 for n in corner_nums]
+                sel_corner_idx = st.selectbox("Corner", range(len(corner_nums)),
+                                              format_func=lambda i: corner_labels[i],
+                                              key=f"ca_corner_{session_key}_{ca_seg}_{ref_drv_ca}")
+                corner_row = corners_df.iloc[sel_corner_idx]
 
-        # ── Individual corner deep dive ────────────────────────────────────
-        st.markdown('<div class="section-header">Individual Corner Deep Dive</div>', unsafe_allow_html=True)
-        corner_nums  = corners_df["corner_num"].tolist()
-        corner_labels = [f"T{n}  ({corners_df.loc[corners_df['corner_num']==n,'length_m'].values[0]:.0f}m)"
-                         for n in corner_nums]
-        sel_corner_idx = st.selectbox("Corner", range(len(corner_nums)),
-                                      format_func=lambda i: corner_labels[i], key="ca_corner")
-        corner_row = corners_df.iloc[sel_corner_idx]
+                v_s    = float(corner_row["view_start"])
+                v_e    = float(corner_row["view_end"])
+                apex_d = float(corner_row["apex_dist"])
 
-        v_s    = float(corner_row["view_start"])
-        v_e    = float(corner_row["view_end"])
-        apex_d = float(corner_row["apex_dist"])
+                # ── Zoomed map ────────────────────────────────────────────────────
+                from plotly.subplots import make_subplots as _msp
+                fig_corner = go.Figure()
 
-        # ── Zoomed map ────────────────────────────────────────────────────
-        from plotly.subplots import make_subplots as _msp
-        fig_corner = go.Figure()
+                # Grey track background for this segment
+                for acr, td in ca_clean.items():
+                    if "x" not in td.columns or "distance" not in td.columns:
+                        continue
+                    mask = (td["distance"] >= v_s) & (td["distance"] <= v_e)
+                    if not mask.any():
+                        continue
+                    color = drv_colors_ca.get(acr, "#fff")
+                    # Background outline (first driver only)
+                    if acr == list(ca_clean.keys())[0]:
+                        fig_corner.add_trace(go.Scatter(
+                            x=td.loc[mask,"x"], y=td.loc[mask,"y"],
+                            mode="lines", line=dict(color="#2a2a35", width=22),
+                            hoverinfo="skip", showlegend=False))
 
-        # Grey track background for this segment
-        for acr, td in ca_clean.items():
-            if "x" not in td.columns or "distance" not in td.columns:
-                continue
-            mask = (td["distance"] >= v_s) & (td["distance"] <= v_e)
-            if not mask.any():
-                continue
-            color = drv_colors_ca.get(acr, "#fff")
-            # Background outline (first driver only)
-            if acr == list(ca_clean.keys())[0]:
-                fig_corner.add_trace(go.Scatter(
-                    x=td.loc[mask,"x"], y=td.loc[mask,"y"],
-                    mode="lines", line=dict(color="#2a2a35", width=22),
-                    hoverinfo="skip", showlegend=False))
+                    spd_seg = td.loc[mask,"speed"] if "speed" in td.columns else None
+                    hover_corner = td.loc[mask].apply(
+                        lambda r: f"<b>{acr}</b><br>Dist: {r['distance']:.0f}m<br>"
+                                  f"Speed: {r.get('speed',0):.0f} km/h<br>"
+                                  f"Throttle: {r.get('throttle',0):.0f}%<br>"
+                                  f"Brake: {r.get('brake',0):.0f}%", axis=1
+                    ).tolist()
 
-            spd_seg = td.loc[mask,"speed"] if "speed" in td.columns else None
-            hover_corner = td.loc[mask].apply(
-                lambda r: f"<b>{acr}</b><br>Dist: {r['distance']:.0f}m<br>"
-                          f"Speed: {r.get('speed',0):.0f} km/h<br>"
-                          f"Throttle: {r.get('throttle',0):.0f}%<br>"
-                          f"Brake: {r.get('brake',0):.0f}%", axis=1
-            ).tolist()
+                    fig_corner.add_trace(go.Scatter(
+                        x=td.loc[mask,"x"], y=td.loc[mask,"y"],
+                        mode="lines+markers",
+                        line=dict(color=color, width=3),
+                        marker=dict(
+                            size=5,
+                            color=td.loc[mask,"speed"] if spd_seg is not None else color,
+                            colorscale="RdYlGn", showscale=False,
+                            cmin=100, cmax=320,
+                        ),
+                        name=acr, text=hover_corner, hovertemplate="%{text}<extra></extra>",
+                    ))
 
-            fig_corner.add_trace(go.Scatter(
-                x=td.loc[mask,"x"], y=td.loc[mask,"y"],
-                mode="lines+markers",
-                line=dict(color=color, width=3),
-                marker=dict(
-                    size=5,
-                    color=td.loc[mask,"speed"] if spd_seg is not None else color,
-                    colorscale="RdYlGn", showscale=False,
-                    cmin=100, cmax=320,
-                ),
-                name=acr, text=hover_corner, hovertemplate="%{text}<extra></extra>",
-            ))
+                # Apex markers
+                for acr, td in ca_clean.items():
+                    if "distance" not in td.columns: continue
+                    apex_mask  = (td["distance"] - apex_d).abs()
+                    closest    = apex_mask.idxmin()
+                    color      = drv_colors_ca.get(acr, "#fff")
+                    apex_speed = td.loc[closest,"speed"] if "speed" in td.columns else 0
+                    fig_corner.add_trace(go.Scatter(
+                        x=[td.loc[closest,"x"]], y=[td.loc[closest,"y"]],
+                        mode="markers+text",
+                        marker=dict(symbol="circle", size=12, color=color,
+                                    line=dict(color="#000", width=2)),
+                        text=[f"{acr}<br>{apex_speed:.0f}"],
+                        textposition="top center",
+                        textfont=dict(color=color, size=9),
+                        hovertemplate=f"<b>{acr}</b> apex<br>{apex_speed:.0f} km/h<extra></extra>",
+                        showlegend=False,
+                    ))
 
-        # Apex markers
-        for acr, td in ca_clean.items():
-            if "distance" not in td.columns: continue
-            apex_mask  = (td["distance"] - apex_d).abs()
-            closest    = apex_mask.idxmin()
-            color      = drv_colors_ca.get(acr, "#fff")
-            apex_speed = td.loc[closest,"speed"] if "speed" in td.columns else 0
-            fig_corner.add_trace(go.Scatter(
-                x=[td.loc[closest,"x"]], y=[td.loc[closest,"y"]],
-                mode="markers+text",
-                marker=dict(symbol="circle", size=12, color=color,
-                            line=dict(color="#000", width=2)),
-                text=[f"{acr}<br>{apex_speed:.0f}"],
-                textposition="top center",
-                textfont=dict(color=color, size=9),
-                hovertemplate=f"<b>{acr}</b> apex<br>{apex_speed:.0f} km/h<extra></extra>",
-                showlegend=False,
-            ))
+                fig_corner.update_layout(
+                    template="plotly_dark", paper_bgcolor="#0d0d0f", plot_bgcolor="#0d0d0f",
+                    xaxis=dict(visible=False, scaleanchor="y", scaleratio=1),
+                    yaxis=dict(visible=False),
+                    height=420, margin=dict(l=10,r=10,t=20,b=10),
+                    legend=dict(bgcolor="rgba(13,13,15,0.85)", bordercolor="#333",
+                                borderwidth=1, font=dict(size=12)),
+                    title=dict(text=f"Turn {int(corner_row['corner_num'])}  ·  "
+                                    f"{corner_row['length_m']:.0f}m  ·  "
+                                    f"apex {corner_row['apex_dist']:.0f}m",
+                               font=dict(color="#888", size=12)),
+                )
+                st.plotly_chart(fig_corner, use_container_width=True)
 
-        fig_corner.update_layout(
-            template="plotly_dark", paper_bgcolor="#0d0d0f", plot_bgcolor="#0d0d0f",
-            xaxis=dict(visible=False, scaleanchor="y", scaleratio=1),
-            yaxis=dict(visible=False),
-            height=420, margin=dict(l=10,r=10,t=20,b=10),
-            legend=dict(bgcolor="rgba(13,13,15,0.85)", bordercolor="#333",
-                        borderwidth=1, font=dict(size=12)),
-            title=dict(text=f"Turn {int(corner_row['corner_num'])}  ·  "
-                            f"{corner_row['length_m']:.0f}m  ·  "
-                            f"apex {corner_row['apex_dist']:.0f}m",
-                       font=dict(color="#888", size=12)),
-        )
-        st.plotly_chart(fig_corner, use_container_width=True)
+                # ── Speed / throttle / brake traces through the corner ─────────────
+                from plotly.subplots import make_subplots as _msp2
+                fig_traces = _msp2(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.04,
+                                   subplot_titles=["Speed (km/h)", "Throttle (%)", "Brake"],
+                                   row_heights=[0.45, 0.3, 0.25])
 
-        # ── Speed / throttle / brake traces through the corner ─────────────
-        from plotly.subplots import make_subplots as _msp2
-        fig_traces = _msp2(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.04,
-                           subplot_titles=["Speed (km/h)", "Throttle (%)", "Brake"],
-                           row_heights=[0.45, 0.3, 0.25])
+                for acr, td in ca_clean.items():
+                    if "distance" not in td.columns: continue
+                    mask  = (td["distance"] >= v_s) & (td["distance"] <= v_e)
+                    if not mask.any(): continue
+                    color = drv_colors_ca.get(acr, "#fff")
+                    dist  = td.loc[mask,"distance"]
 
-        for acr, td in ca_clean.items():
-            if "distance" not in td.columns: continue
-            mask  = (td["distance"] >= v_s) & (td["distance"] <= v_e)
-            if not mask.any(): continue
-            color = drv_colors_ca.get(acr, "#fff")
-            dist  = td.loc[mask,"distance"]
+                    for row, ch in enumerate(["speed","throttle","brake"], 1):
+                        if ch not in td.columns: continue
+                        vals = td.loc[mask, ch]
+                        fig_traces.add_trace(go.Scatter(
+                            x=dist, y=vals, mode="lines", name=acr,
+                            line=dict(color=color, width=2),
+                            legendgroup=acr, showlegend=(row==1),
+                            hovertemplate=f"<b>{acr}</b> {ch}: %{{y:.1f}}<extra></extra>",
+                        ), row=row, col=1)
 
-            for row, ch in enumerate(["speed","throttle","brake"], 1):
-                if ch not in td.columns: continue
-                vals = td.loc[mask, ch]
-                fig_traces.add_trace(go.Scatter(
-                    x=dist, y=vals, mode="lines", name=acr,
-                    line=dict(color=color, width=2),
-                    legendgroup=acr, showlegend=(row==1),
-                    hovertemplate=f"<b>{acr}</b> {ch}: %{{y:.1f}}<extra></extra>",
-                ), row=row, col=1)
+                # Mark apex distance
+                fig_traces.add_vline(x=apex_d, line=dict(color="#888", width=1, dash="dot"),
+                                     annotation_text="apex", annotation_font=dict(color="#888", size=9))
 
-        # Mark apex distance
-        fig_traces.add_vline(x=apex_d, line=dict(color="#888", width=1, dash="dot"),
-                             annotation_text="apex", annotation_font=dict(color="#888", size=9))
+                for r in range(1,4):
+                    fig_traces.update_xaxes(
+                        gridcolor="#1e1e2a", zeroline=False,
+                        showspikes=True, spikemode="across", spikesnap="cursor",
+                        spikecolor="#aaa", spikethickness=1, row=r, col=1)
+                    fig_traces.update_yaxes(gridcolor="#1e1e2a", zeroline=False, row=r, col=1)
 
-        for r in range(1,4):
-            fig_traces.update_xaxes(
-                gridcolor="#1e1e2a", zeroline=False,
-                showspikes=True, spikemode="across", spikesnap="cursor",
-                spikecolor="#aaa", spikethickness=1, row=r, col=1)
-            fig_traces.update_yaxes(gridcolor="#1e1e2a", zeroline=False, row=r, col=1)
-
-        fig_traces.update_xaxes(title_text="Distance (m)", row=3, col=1)
-        fig_traces.update_layout(
-            template="plotly_dark", paper_bgcolor="#0d0d0f", plot_bgcolor="#13131a",
-            font=dict(family="Exo 2, sans-serif", color="#ccc", size=11),
-            height=480, margin=dict(l=10,r=10,t=30,b=10),
-            hovermode="x unified",
-            legend=dict(bgcolor="#0d0d0f", bordercolor="#333", borderwidth=1),
-        )
-        st.plotly_chart(fig_traces, use_container_width=True)
-
-        # ── Delta time through the corner ──────────────────────────────────
-        if len(ca_clean) >= 2:
-            st.markdown('<div class="section-header">⏱ Time Delta Through Corner</div>', unsafe_allow_html=True)
-            ref_ca    = st.selectbox("Reference driver (delta)", list(ca_clean.keys()), key="ca_delta_ref")
-            delta_fig = go.Figure()
-            for acr, td in ca_clean.items():
-                if acr == ref_ca: continue
-                color    = drv_colors_ca.get(acr, "#fff")
-                full_delta = get_delta_to_ref(ref_ca, acr, ca_clean[ref_ca], td)
-                if full_delta.empty: continue
-                # Clip to corner window
-                mask_d = (full_delta["distance"] >= v_s) & (full_delta["distance"] <= v_e)
-                seg    = full_delta[mask_d]
-                if seg.empty: continue
-                # Offset so delta=0 at corner entry
-                offset = seg["delta"].iloc[0]
-                delta_fig.add_trace(go.Scatter(
-                    x=seg["distance"], y=seg["delta"] - offset,
-                    mode="lines", name=f"{acr} vs {ref_ca}",
-                    line=dict(color=color, width=2),
-                    hovertemplate=f"<b>{acr}</b> %{{x:.0f}}m → %{{y:+.3f}}s<extra></extra>",
-                ))
-
-            if delta_fig.data:
-                delta_fig.add_vline(x=apex_d, line=dict(color="#888", width=1, dash="dot"),
-                                    annotation_text="apex", annotation_font=dict(color="#888", size=9))
-                delta_fig.add_hline(y=0, line_dash="dot", line_color="#555")
-                delta_fig.update_layout(
+                fig_traces.update_xaxes(title_text="Distance (m)", row=3, col=1)
+                fig_traces.update_layout(
                     template="plotly_dark", paper_bgcolor="#0d0d0f", plot_bgcolor="#13131a",
-                    xaxis=dict(title="Distance (m)", gridcolor="#222"),
-                    yaxis=dict(title=f"Δ vs {ref_ca} (s, zeroed at entry)", gridcolor="#222",
-                               tickformat="+.3f"),
+                    font=dict(family="Exo 2, sans-serif", color="#ccc", size=11),
+                    height=480, margin=dict(l=10,r=10,t=30,b=10),
+                    hovermode="x unified",
                     legend=dict(bgcolor="#0d0d0f", bordercolor="#333", borderwidth=1),
-                    height=240, margin=dict(l=10,r=10,t=10,b=10), hovermode="x unified")
-                st.plotly_chart(delta_fig, use_container_width=True)
-                st.caption("Delta zeroed at corner entry — positive = comp lost time vs reference through this corner.")
+                )
+                st.plotly_chart(fig_traces, use_container_width=True)
+
+                # ── Delta time through the corner ──────────────────────────────────
+                if len(ca_clean) >= 2:
+                    st.markdown('<div class="section-header">⏱ Time Delta Through Corner</div>', unsafe_allow_html=True)
+                    ref_ca    = st.selectbox("Reference driver (delta)", list(ca_clean.keys()), key="ca_delta_ref")
+                    delta_fig = go.Figure()
+                    for acr, td in ca_clean.items():
+                        if acr == ref_ca: continue
+                        color    = drv_colors_ca.get(acr, "#fff")
+                        full_delta = get_delta_to_ref(ref_ca, acr, ca_clean[ref_ca], td)
+                        if full_delta.empty: continue
+                        # Clip to corner window
+                        mask_d = (full_delta["distance"] >= v_s) & (full_delta["distance"] <= v_e)
+                        seg    = full_delta[mask_d]
+                        if seg.empty: continue
+                        # Offset so delta=0 at corner entry
+                        offset = seg["delta"].iloc[0]
+                        delta_fig.add_trace(go.Scatter(
+                            x=seg["distance"], y=seg["delta"] - offset,
+                            mode="lines", name=f"{acr} vs {ref_ca}",
+                            line=dict(color=color, width=2),
+                            hovertemplate=f"<b>{acr}</b> %{{x:.0f}}m → %{{y:+.3f}}s<extra></extra>",
+                        ))
+
+                    if delta_fig.data:
+                        delta_fig.add_vline(x=apex_d, line=dict(color="#888", width=1, dash="dot"),
+                                            annotation_text="apex", annotation_font=dict(color="#888", size=9))
+                        delta_fig.add_hline(y=0, line_dash="dot", line_color="#555")
+                        delta_fig.update_layout(
+                            template="plotly_dark", paper_bgcolor="#0d0d0f", plot_bgcolor="#13131a",
+                            xaxis=dict(title="Distance (m)", gridcolor="#222"),
+                            yaxis=dict(title=f"Δ vs {ref_ca} (s, zeroed at entry)", gridcolor="#222",
+                                       tickformat="+.3f"),
+                            legend=dict(bgcolor="#0d0d0f", bordercolor="#333", borderwidth=1),
+                            height=240, margin=dict(l=10,r=10,t=10,b=10), hovermode="x unified")
+                        st.plotly_chart(delta_fig, use_container_width=True)
+                        st.caption("Delta zeroed at corner entry — positive = comp lost time vs reference through this corner.")
 
 
 # ─── FOOTER ───────────────────────────────────────────────────────────────────

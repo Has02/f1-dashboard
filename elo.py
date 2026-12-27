@@ -169,7 +169,11 @@ def _run_elo_pass(
                         1.0 - _expected_score(pre_car[ti], pre_car[pj["team"]])
                         for j, pj in enumerate(classified) if i != j
                     )
-                    driver_pos_vs_car[di].append(exp_pos - pi["pos"])
+                    cls_rank = 1.0 + sum(
+                        1.0 if pj["pos"] < pi["pos"] else (0.5 if pj["pos"] == pi["pos"] else 0.0)
+                        for j, pj in enumerate(classified) if i != j
+                    )
+                    driver_pos_vs_car[di].append(exp_pos - cls_rank)
 
             if record_history and sname in ("Race", "Qualifying"):
                 cls_by_team = defaultdict(list)

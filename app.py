@@ -7,6 +7,7 @@ from plotly.subplots import make_subplots
 from datetime import datetime
 import json, os, hashlib, time
 import numpy as np
+from elo import compute_season_elo, SESSION_WEIGHT_MODES
 
 # ── Telemetry module ──────────────────────────────────────────────────────────
 try:
@@ -206,6 +207,16 @@ def get_season_sessions(year):
 @st.cache_data(ttl=3600)
 def get_season_podiums(min_mk, max_mk):
     data = fetch_query("session_result", f"position<=3&meeting_key>={int(min_mk)}&meeting_key<={int(max_mk)}")
+    return pd.DataFrame(data) if data else pd.DataFrame()
+
+@st.cache_data(ttl=3600)
+def get_season_results(min_mk, max_mk):
+    data = fetch_query("session_result", f"meeting_key>={int(min_mk)}&meeting_key<={int(max_mk)}")
+    return pd.DataFrame(data) if data else pd.DataFrame()
+
+@st.cache_data(ttl=3600)
+def get_season_drivers_all(min_mk, max_mk):
+    data = fetch_query("drivers", f"meeting_key>={int(min_mk)}&meeting_key<={int(max_mk)}")
     return pd.DataFrame(data) if data else pd.DataFrame()
 
 @st.cache_data(ttl=3600)
@@ -529,8 +540,9 @@ if not selected_drivers.empty and all_laps:
 
 # ─── TABS ─────────────────────────────────────────────────────────────────────
 
-tab_season, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs([
+tab_season, tab_elo, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs([
     f"🏆 {year} Season",
+    "🏅 Driver Elo",
     "📈 Lap Times",
     "🔵 Sector Breakdown",
     "⚡ Sector Delta",
@@ -825,6 +837,276 @@ with tab_season:
                     hovermode="x unified", height=400, margin=dict(l=10, r=10, t=35, b=10),
                 )
                 st.plotly_chart(fig_wcc, use_container_width=True)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TAB 0B — CAR-ADJUSTED DRIVER ELO RATINGS
+# ══════════════════════════════════════════════════════════════════════════════
+with tab_elo:
+    st.markdown(
+        f'<div class="section-header">🏅 {year} Car-Adjusted Driver Elo — Skill Independent of Machinery</div>',
+        unsafe_allow_html=True,
+    )
+
+    elo_c1, elo_c2 = st.columns([3, 1])
+    with elo_c1:
+        elo_mode = st.radio(
+            "Session weighting",
+            list(SESSION_WEIGHT_MODES.keys()),
+            horizontal=True,
+            key=f"elo_mode_{year}",
+        )
+    with elo_c2:
+        elo_include_dnfs = st.checkbox(
+            "Count DNFs as losses",
+            value=False,
+            key=f"elo_dnfs_{year}",
+            help="Off by default so mechanical failures do not unfairly penalize Driver Elo.",
+        )
+
+    if race_meetings_df.empty:
+        st.info(f"No completed race results available for {year}.")
+    else:
+        elo_min_mk = int(race_meetings_df["meeting_key"].min())
+        elo_max_mk = int(race_meetings_df["meeting_key"].max())
+
+        with st.spinner(f"Computing {year} car-adjusted Driver Elo…"):
+            all_res_df = get_season_results(elo_min_mk, elo_max_mk)
+            all_drv_df = get_season_drivers_all(elo_min_mk, elo_max_mk)
+
+        # Build WDC rank map from cached championship standings
+        wdc_rank_map = {}
+        wdc_elo_df = get_championship_drivers(elo_min_mk, elo_max_mk)
+        if not wdc_elo_df.empty and "meeting_key" in wdc_elo_df.columns:
+            latest_mk_elo = int(race_meetings_df.sort_values("round_num").iloc[-1]["meeting_key"])
+            wdc_latest_elo = wdc_elo_df[wdc_elo_df["meeting_key"] == latest_mk_elo]
+            if wdc_latest_elo.empty:
+                wdc_latest_elo = wdc_elo_df.sort_values("session_key").drop_duplicates("driver_number", keep="last")
+            for _, wr in wdc_latest_elo.iterrows():
+                if pd.notna(wr.get("driver_number")) and pd.notna(wr.get("position_current")):
+                    wdc_rank_map[int(wr["driver_number"])] = int(wr["position_current"])
+
+        elo_out = compute_season_elo(
+            race_meetings_df,
+            season_sessions_df,
+            all_res_df,
+            all_drv_df,
+            wdc_rank_map=wdc_rank_map,
+            mode=elo_mode,
+            include_dnfs=elo_include_dnfs,
+        )
+        lb_df = elo_out["leaderboard"]
+        car_df = elo_out["car_ratings"]
+        drv_hist = elo_out["driver_history"]
+        car_hist = elo_out["car_history"]
+
+        if lb_df.empty:
+            st.warning(f"Not enough classified session results to compute Driver Elo for {year}.")
+        else:
+            # ── KPI Cards ─────────────────────────────────────────────────
+            top_drv = lb_df.iloc[0]
+            top_car = car_df.iloc[0] if not car_df.empty else None
+
+            min_races_kpi = max(3, len(race_meetings_df) // 4)
+            reg_df = lb_df[lb_df["races"] >= min_races_kpi]
+            if reg_df.empty:
+                reg_df = lb_df
+
+            outperf_df = reg_df[reg_df["rank_vs_wdc"].notna()].sort_values(
+                ["rank_vs_wdc", "driver_elo"], ascending=[False, False]
+            )
+            best_outperf = outperf_df.iloc[0] if not outperf_df.empty else reg_df.iloc[0]
+
+            h2h_df = reg_df[reg_df["race_h2h_total"] >= min_races_kpi].copy()
+            if not h2h_df.empty:
+                h2h_df["_pct"] = h2h_df["race_h2h_wins"] / h2h_df["race_h2h_total"]
+                best_h2h = h2h_df.sort_values(["_pct", "race_h2h_wins"], ascending=[False, False]).iloc[0]
+            else:
+                best_h2h = None
+
+            k1, k2, k3, k4 = st.columns(4)
+            with k1:
+                tc = top_drv["team_colour"] or driver_color(top_drv["team_name"])
+                st.markdown(f"""
+                <div class='metric-card' style='border-top:3px solid {tc};'>
+                  <div class='metric-label'>#1 Driver Elo</div>
+                  <div class='metric-value' style='color:{tc};'>{top_drv['acronym']} · {top_drv['driver_elo']:.1f}</div>
+                  <div style='font-size:11px;color:#888;margin-top:4px;'>{top_drv['team_name']} ({top_drv['elo_change']:+.1f} vs 1500)</div>
+                </div>""", unsafe_allow_html=True)
+            with k2:
+                oc = best_outperf["team_colour"] or driver_color(best_outperf["team_name"])
+                ov = best_outperf["rank_vs_wdc"]
+                ov_str = f"{int(ov):+d} vs WDC" if pd.notna(ov) else f"{best_outperf['avg_pos_vs_car']:+.2f} pos"
+                ov_sub = (f"Elo #{int(best_outperf['elo_rank'])} vs WDC #{int(best_outperf['wdc_rank'])} ({best_outperf['team_name']})"
+                          if pd.notna(best_outperf.get("wdc_rank")) else best_outperf["team_name"])
+                st.markdown(f"""
+                <div class='metric-card' style='border-top:3px solid {oc};'>
+                  <div class='metric-label'>Biggest Car Outperformer</div>
+                  <div class='metric-value' style='color:{oc};'>{best_outperf['acronym']} · {ov_str}</div>
+                  <div style='font-size:11px;color:#888;margin-top:4px;'>{ov_sub}</div>
+                </div>""", unsafe_allow_html=True)
+            with k3:
+                if top_car is not None:
+                    cc = top_car["team_colour"] or driver_color(top_car["team_name"])
+                    st.markdown(f"""
+                    <div class='metric-card' style='border-top:3px solid {cc};'>
+                      <div class='metric-label'>#1 Car Elo</div>
+                      <div class='metric-value' style='color:{cc};'>{top_car['car_elo']:.1f}</div>
+                      <div style='font-size:11px;color:#888;margin-top:4px;'>{top_car['team_name']} ({top_car['elo_change']:+.1f} vs 1500)</div>
+                    </div>""", unsafe_allow_html=True)
+            with k4:
+                if best_h2h is not None:
+                    hc = best_h2h["team_colour"] or driver_color(best_h2h["team_name"])
+                    hpct = int(round(100 * best_h2h["race_h2h_wins"] / best_h2h["race_h2h_total"]))
+                    st.markdown(f"""
+                    <div class='metric-card' style='border-top:3px solid {hc};'>
+                      <div class='metric-label'>Top Teammate Race H2H</div>
+                      <div class='metric-value' style='color:{hc};'>{best_h2h['acronym']} · {best_h2h['race_h2h']}</div>
+                      <div style='font-size:11px;color:#888;margin-top:4px;'>{hpct}% win rate ({best_h2h['team_name']})</div>
+                    </div>""", unsafe_allow_html=True)
+
+            st.markdown("<br>", unsafe_allow_html=True)
+
+            # ── Leaderboard Table ─────────────────────────────────────────
+            st.markdown('<div class="section-header">Car-Adjusted Driver Elo Leaderboard</div>', unsafe_allow_html=True)
+            disp_lb = pd.DataFrame({
+                "Elo #": lb_df["elo_rank"],
+                "Driver": lb_df.apply(lambda r: f"{r['acronym']} — {r['full_name']}", axis=1),
+                "Team": lb_df["team_name"],
+                "Driver Elo": lb_df["driver_elo"],
+                "Δ vs 1500": lb_df["elo_change"].apply(lambda x: f"{x:+.1f}"),
+                "Car Elo": lb_df["car_elo"],
+                "WDC #": lb_df["wdc_rank"].apply(lambda x: int(x) if pd.notna(x) else "—"),
+                "Elo vs WDC": lb_df["rank_vs_wdc"].apply(lambda x: f"{int(x):+d}" if pd.notna(x) else "—"),
+                "Pos vs Car Exp": lb_df["avg_pos_vs_car"].apply(lambda x: f"{x:+.2f}"),
+                "Race H2H": lb_df["race_h2h"],
+                "Quali H2H": lb_df["qual_h2h"],
+                "Races": lb_df["races"],
+            })
+            st.dataframe(disp_lb, use_container_width=True, hide_index=True, height=min(760, 42 + 35 * len(disp_lb)))
+            st.download_button(
+                f"⬇️ Export {year} Driver Elo leaderboard (CSV)",
+                lb_df.to_csv(index=False),
+                file_name=f"f1_{year}_driver_elo.csv",
+                mime="text/csv",
+                key=f"elo_csv_{year}",
+            )
+
+            # ── Driver Skill vs Car Performance Scatter ───────────────────
+            st.markdown('<div class="section-header">Driver Skill vs Car Performance</div>', unsafe_allow_html=True)
+            fig_sc = go.Figure()
+            for _, r in lb_df.iterrows():
+                c = r["team_colour"] or driver_color(r["team_name"])
+                wdc_txt = f"WDC #{int(r['wdc_rank'])}" if pd.notna(r["wdc_rank"]) else "WDC —"
+                fig_sc.add_trace(go.Scatter(
+                    x=[r["car_elo"]],
+                    y=[r["driver_elo"]],
+                    mode="markers+text",
+                    text=[r["acronym"]],
+                    textposition="top center",
+                    textfont=dict(size=10, color="#e8e8e8"),
+                    marker=dict(size=12, color=c, line=dict(width=1.2, color="#111")),
+                    name=r["team_name"],
+                    showlegend=False,
+                    hovertemplate=(
+                        f"<b>{r['acronym']}</b> ({r['team_name']})<br>"
+                        f"Driver Elo: {r['driver_elo']:.1f} (Rank #{int(r['elo_rank'])})<br>"
+                        f"Car Elo: {r['car_elo']:.1f}<br>"
+                        f"{wdc_txt} | Race H2H: {r['race_h2h']} | Quali H2H: {r['qual_h2h']}<br>"
+                        f"Avg Pos vs Car Exp: {r['avg_pos_vs_car']:+.2f}<extra></extra>"
+                    ),
+                ))
+            fig_sc.add_hline(y=1500, line_dash="dot", line_color="#444")
+            fig_sc.add_vline(x=1500, line_dash="dot", line_color="#444")
+            x_min = float(lb_df["car_elo"].min()) - 40
+            x_max = float(lb_df["car_elo"].max()) + 40
+            y_min = float(lb_df["driver_elo"].min()) - 25
+            y_max = float(lb_df["driver_elo"].max()) + 30
+            fig_sc.add_annotation(x=x_min + 10, y=y_max - 5, text="⬆ Outperforming Car",
+                                  showarrow=False, xanchor="left", font=dict(size=11, color="#4fff88"))
+            fig_sc.add_annotation(x=x_max - 10, y=y_max - 5, text="⭐ Elite Driver + Top Car",
+                                  showarrow=False, xanchor="right", font=dict(size=11, color="#ffcc00"))
+            fig_sc.add_annotation(x=x_max - 10, y=y_min + 5, text="⬇ Car Carrying Driver",
+                                  showarrow=False, xanchor="right", font=dict(size=11, color="#ff6666"))
+            fig_sc.update_layout(
+                template="plotly_dark", paper_bgcolor="#0d0d0f", plot_bgcolor="#13131a",
+                font=dict(family="Exo 2", color="#ccc"),
+                xaxis=dict(title="Car Elo (Constructor Pace)", range=[x_min, x_max], gridcolor="#222"),
+                yaxis=dict(title="Driver Elo (Car-Adjusted Skill)", range=[y_min, y_max], gridcolor="#222"),
+                height=460, margin=dict(l=10, r=10, t=20, b=10),
+            )
+            st.plotly_chart(fig_sc, use_container_width=True)
+
+            # ── Elo Progression Charts ────────────────────────────────────
+            st.markdown('<div class="section-header">Season Elo Progression</div>', unsafe_allow_html=True)
+            ep1, ep2 = st.columns(2)
+            with ep1:
+                if not drv_hist.empty:
+                    all_elo_acrs = lb_df["acronym"].tolist()
+                    default_elo_acrs = all_elo_acrs[:8]
+                    sel_elo_acrs = st.multiselect(
+                        "Drivers to plot",
+                        options=all_elo_acrs,
+                        default=default_elo_acrs,
+                        key=f"elo_prog_drvs_{year}",
+                    )
+                    fig_de = go.Figure()
+                    for acr in sel_elo_acrs:
+                        sub = drv_hist[drv_hist["acronym"] == acr].sort_values("round_num")
+                        if sub.empty:
+                            continue
+                        c = sub["team_colour"].iloc[-1] or driver_color(sub["team_name"].iloc[-1])
+                        fig_de.add_trace(go.Scatter(
+                            x=sub["round_label"], y=sub["driver_elo"],
+                            mode="lines+markers", name=acr,
+                            line=dict(color=c, width=2.2), marker=dict(size=4),
+                            hovertemplate=f"<b>{acr}</b> %{{x}}: %{{y:.1f}}<extra></extra>",
+                        ))
+                    fig_de.add_hline(y=1500, line_dash="dot", line_color="#444")
+                    fig_de.update_layout(
+                        title=dict(text="Driver Elo Over Season", font=dict(size=13, color="#ccc")),
+                        template="plotly_dark", paper_bgcolor="#0d0d0f", plot_bgcolor="#13131a",
+                        font=dict(family="Exo 2", color="#ccc"),
+                        xaxis=dict(title="Round", gridcolor="#222"),
+                        yaxis=dict(title="Driver Elo", gridcolor="#222"),
+                        legend=dict(bgcolor="#0d0d0f", bordercolor="#333", borderwidth=1),
+                        hovermode="x unified", height=400, margin=dict(l=10, r=10, t=35, b=10),
+                    )
+                    st.plotly_chart(fig_de, use_container_width=True)
+
+            with ep2:
+                if not car_hist.empty:
+                    fig_ce = go.Figure()
+                    for tname in car_df["team_name"].tolist():
+                        sub = car_hist[car_hist["team_name"] == tname].sort_values("round_num")
+                        if sub.empty:
+                            continue
+                        c = sub["team_colour"].iloc[-1] or driver_color(tname)
+                        fig_ce.add_trace(go.Scatter(
+                            x=sub["round_label"], y=sub["car_elo"],
+                            mode="lines+markers", name=tname,
+                            line=dict(color=c, width=2.2), marker=dict(size=4),
+                            hovertemplate=f"<b>{tname}</b> %{{x}}: %{{y:.1f}}<extra></extra>",
+                        ))
+                    fig_ce.add_hline(y=1500, line_dash="dot", line_color="#444")
+                    fig_ce.update_layout(
+                        title=dict(text="Car Elo Over Season (Constructor Pace)", font=dict(size=13, color="#ccc")),
+                        template="plotly_dark", paper_bgcolor="#0d0d0f", plot_bgcolor="#13131a",
+                        font=dict(family="Exo 2", color="#ccc"),
+                        xaxis=dict(title="Round", gridcolor="#222"),
+                        yaxis=dict(title="Car Elo", gridcolor="#222"),
+                        legend=dict(bgcolor="#0d0d0f", bordercolor="#333", borderwidth=1),
+                        hovermode="x unified", height=400, margin=dict(l=10, r=10, t=35, b=10),
+                    )
+                    st.plotly_chart(fig_ce, use_container_width=True)
+
+            with st.expander("ℹ️ How Car-Adjusted Driver Elo Works"):
+                st.markdown("""
+- **Joint Driver + Car Model:** Every driver starts at **1500** Driver Elo, and each constructor has a separate **Car Elo** (baseline **1500**). A driver's expected pairwise performance against the grid uses their combined package rating `Driver Elo + (Car Elo − 1500)`.
+- **Teammate Cancellation:** Between teammates, `Car Elo` cancels out identically — so beating your teammate is pure driver skill.
+- **Rewarding Outperformance:** In each session, the team's average residual updates **Car Elo** (capturing car pace & upgrades), while each driver's **Driver Elo** updates from both their teammate-relative margin (65%) and their car-adjusted grid outperformance (35%). A driver in a midfield or backmarker car who consistently beats their teammate and finishes ahead of their car's expected position climbs the leaderboard.
+- **Two-Pass Car Prior:** Pass 1 estimates each constructor's opening baseline so early rounds (R1–R6) do not leak raw car speed into Driver Elo. Pass 2 then runs chronologically from 1500 for every driver.
+- **DNFs:** Mechanical/unclassified DNFs are excluded by default so reliability issues do not unfairly tank Driver Elo (toggle *Count DNFs as losses* above to include them).
+                """)
 
 # ── Stop session-comparison tabs cleanly if no drivers or raw laps loaded ─────
 if selected_drivers.empty or not all_laps:

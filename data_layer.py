@@ -41,10 +41,14 @@ def _fastf1_has_auth() -> bool:
     except Exception:
         return False
 
-def fastf1_available() -> bool:
-    return _FF1_AVAILABLE and (
-        _fastf1_has_auth() or any(s is not None for s in _session_cache.values())
-    )
+def fastf1_available(year=None, gp=None, session_name=None) -> bool:
+    if not _FF1_AVAILABLE:
+        return False
+    if _fastf1_has_auth():
+        return True
+    if year is not None and gp is not None and session_name is not None:
+        return _session_cache.get((year, gp, session_name)) is not None
+    return False
 
 _FF1_SESSION_MAP = {
     "Practice 1": "Practice 1", "Practice 2": "Practice 2",

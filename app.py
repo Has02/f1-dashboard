@@ -28,7 +28,7 @@ try:
     DATA_LAYER_AVAILABLE = True
 except ImportError:
     DATA_LAYER_AVAILABLE = False
-    def fastf1_available(): return False
+    def fastf1_available(*_args, **_kwargs): return False
 
 # ─── CONFIG ───────────────────────────────────────────────────────────────────
 
@@ -1038,7 +1038,7 @@ with tab4:
                                     get_qual_segments)
 
         # ── Source badge ──────────────────────────────────────────────────
-        if fastf1_available():
+        if fastf1_available(year, meeting_location, session_type):
             st.success("⚡ FastF1 active — distance-aligned 240 Hz telemetry")
         else:
             st.info("📡 OpenF1 telemetry active — GPS & car data (distance-aligned in meters)")
@@ -1046,7 +1046,7 @@ with tab4:
         is_qual = SESSION_LAP_COUNTS.get(session_type, "medium") == "low"
 
         # ── Q segment selector (qual sessions only) ───────────────────────
-        if is_qual and DATA_LAYER_AVAILABLE and fastf1_available():
+        if is_qual and DATA_LAYER_AVAILABLE and fastf1_available(year, meeting_location, "Qualifying"):
             avail_segs = get_qual_segments(year, meeting_location)
             q_seg_sel  = st.radio("Q Segment", avail_segs, horizontal=True, key="q_seg")
         else:
@@ -1533,7 +1533,7 @@ with tab9:
         )
 
         # ── Segment + driver colour map ───────────────────────────────────
-        ca_segs = get_qual_segments(year, meeting_location) if (is_qual_ca and fastf1_available()) else ["Best"]
+        ca_segs = get_qual_segments(year, meeting_location) if (is_qual_ca and fastf1_available(year, meeting_location, "Qualifying")) else ["Best"]
         ca_seg  = st.radio("Lap source", ca_segs, horizontal=True, key="ca_seg")
         drv_colors_ca = {r.get("name_acronym"): drv_color_str(r) for _, r in selected_drivers.iterrows()}
 

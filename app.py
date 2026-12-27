@@ -365,9 +365,11 @@ with st.sidebar:
     def _fmt_meeting_label(row):
         name = row.get("meeting_name", row.get("country_name", "?"))
         loc = row.get("location", "")
+        date_str = str(row.get("date_start", ""))[:10]
         rnum = int(row.get("round_num", 0))
         if rnum == 0:
-            return f"TEST · {name} ({loc})" if loc else f"TEST · {name}"
+            meta = ", ".join(p for p in [loc, date_str] if p)
+            return f"TEST · {name} ({meta})" if meta else f"TEST · {name}"
         return f"R{rnum} · {name}"
 
     meeting_labels = meetings_df.apply(_fmt_meeting_label, axis=1).tolist()

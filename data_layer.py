@@ -31,8 +31,21 @@ try:
 except ImportError:
     _FF1_AVAILABLE = False
 
+def _fastf1_has_auth() -> bool:
+    if os.environ.get("F1_USERNAME") and os.environ.get("F1_PASSWORD"):
+        return True
+    try:
+        from fastf1.req import token_manager
+    except ImportError:
+        return True
+    try:
+        token = token_manager.get_stored()
+        return token is not None and token.is_valid()
+    except Exception:
+        return False
+
 def fastf1_available() -> bool:
-    return _FF1_AVAILABLE and bool(os.environ.get("F1_USERNAME") and os.environ.get("F1_PASSWORD"))
+    return _FF1_AVAILABLE and _fastf1_has_auth()
 
 _FF1_SESSION_MAP = {
     "Practice 1": "Practice 1", "Practice 2": "Practice 2",

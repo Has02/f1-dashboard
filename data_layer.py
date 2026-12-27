@@ -36,16 +36,15 @@ def _fastf1_has_auth() -> bool:
         return True
     try:
         from fastf1.req import token_manager
-    except ImportError:
-        return True
-    try:
         token = token_manager.get_stored()
         return token is not None and token.is_valid()
     except Exception:
         return False
 
 def fastf1_available() -> bool:
-    return _FF1_AVAILABLE and _fastf1_has_auth()
+    return _FF1_AVAILABLE and (
+        _fastf1_has_auth() or any(s is not None for s in _session_cache.values())
+    )
 
 _FF1_SESSION_MAP = {
     "Practice 1": "Practice 1", "Practice 2": "Practice 2",
@@ -57,13 +56,15 @@ _FF1_SESSION_MAP = {
 _session_cache = {}
 
 def _load_ff1_session(year, gp, session_name):
-    if not fastf1_available():
+    if not _FF1_AVAILABLE:
         return None
     if "testing" in str(gp).lower() or str(session_name).lower().startswith("day "):
         return None
     key = (year, gp, session_name)
     if key in _session_cache:
         return _session_cache[key]
+    if not _fastf1_has_auth():
+        return None
     try:
         ff1_name = _FF1_SESSION_MAP.get(session_name, session_name)
         sess = fastf1.get_session(year, gp, ff1_name)

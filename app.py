@@ -504,7 +504,7 @@ else:
 
 # ─── SUMMARY METRICS ──────────────────────────────────────────────────────────
 
-if not selected_drivers.empty and not laps_df.empty:
+if not selected_drivers.empty and all_laps:
     st.markdown(f"""
     <div class='section-header'>📊 {selected_meeting.get('meeting_name','').upper()} · {session_type.upper()}</div>
     """, unsafe_allow_html=True)
@@ -826,8 +826,8 @@ with tab_season:
                 )
                 st.plotly_chart(fig_wcc, use_container_width=True)
 
-# ── Stop session-comparison tabs cleanly if no drivers or laps loaded ─────────
-if selected_drivers.empty or laps_df.empty:
+# ── Stop session-comparison tabs cleanly if no drivers or raw laps loaded ─────
+if selected_drivers.empty or not all_laps:
     _session_msg = ("Select at least one driver in the sidebar to view session analysis."
                     if selected_drivers.empty else "No lap data found for the selected drivers in this session.")
     for _t in (tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9):
